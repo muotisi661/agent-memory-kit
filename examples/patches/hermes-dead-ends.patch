@@ -1,0 +1,190 @@
+diff --git a/agent/context_compressor.py b/agent/context_compressor.py
+index b5fd212587..db4f6a809a 100644
+--- a/agent/context_compressor.py
++++ b/agent/context_compressor.py
+@@ -1027,6 +1027,38 @@ Spend up to ~{_LEAN_SESSION_LOG_BUDGET_TOKENS} tokens here — this section is t
+ # Anchor ledger: mechanically harvested exact identifiers, no LLM, so needle facts
+ # (SHAs, ids, error strings) cannot be paraphrased away; also a session_search map.
+ _LEAN_ANCHOR_HEADING = "## Anchor Index (mechanically extracted, exact)"
++# Dead-ends ledger: mechanically harvested FAILED attempts from the compacted region.
++# The anchor index preserves identifiers; this preserves *negative knowledge* — which
++# approaches were already proven not to work — so the agent does not re-run a dead path
++# six turns later. LLM-free and deterministic, like the anchor index.
++_LEAN_DEAD_ENDS_HEADING = "## Dead Ends (already failed — do not retry unchanged)"
++_DEAD_ENDS_MAX_ITEMS = 20
++_DEAD_ENDS_MAX_CHARS = 4_000
++_DEAD_ENDS_FAILURE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
++    # Line-anchored on purpose: an error string quoted INSIDE a file/diff/log body
++    # (``except Exception as exc:`` in source code) is not a failed tool call.
++    ("exit", re.compile(r"(?:[Ee]xit code|exit_code)[:\s]*([1-9]\d{0,2})")),
++    ("traceback", re.compile(r"(?m)^Traceback \(most recent call last\)")),
++    ("exception", re.compile(
++        r"(?m)^\s*(?:[A-Za-z_]{0,40}(?:Error|Exception)|FATAL|fatal error)\s*:\s*([^\n]{0,110})")),
++    ("excepthdr", re.compile(r"(?m)^\s*(OSError|RuntimeError|ImportError|ModuleNotFoundError|ValueError|"
++                             r"TypeError|KeyError|AttributeError|FileNotFoundError|PermissionError|"
++                             r"ConnectionError|TimeoutError|CalledProcessError|HTTPError|URLerror)\b")),
++    ("denied", re.compile(r"(EACCES|EPERM|Permission denied|Access is denied|拒绝访问|权限不足)", re.I)),
++    ("missing", re.compile(r"(command not found|No such file or directory|ModuleNotFoundError|"
++                           r"not recognized as an internal or external command|Collection not found)", re.I)),
++    ("net", re.compile(r"(Connection refused|Could not connect|timed out|连接被拒绝|连接超时)", re.I)),
++]
++# Read-only tools only OBSERVE the world: error-looking text in their output is data
++# (source code, docs, search hits), never a failed attempt. Only tools with side effects
++# or execution can hold a dead end.
++_DEAD_ENDS_OBSERVER_TOOLS = frozenset({
++    "read_file", "skill_view", "skills_list", "search_files", "web_search", "web_extract",
++    "vision_analyze", "session_search", "tool_search", "tool_describe", "todo_list",
++    "memory", "clarify", "text_to_speech", "react_to_message", "mcp__obsidian__vault_read",
++    "mcp__obsidian__search_simple", "mcp__obsidian__search_query", "mcp__obsidian__vault_list",
++    "mcp__obsidian__tag_list", "mcp__obsidian__vault_get_document_map", "browser_state",
++})
+ _LEAN_ANCHOR_BUDGET_CHARS = 7_000
+ _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
+     ("PRs/issues", re.compile(r"#\d{3,6}\b"), 120),
+@@ -1077,6 +1109,138 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
+     )
+ 
+ 
++def _dead_end_text(content: Any) -> str:
++    """Flatten a tool-result payload to plain text (str, ``{"content": ...}`` JSON, or parts list)."""
++    if isinstance(content, str):
++        if content[:1] in ("{", "["):
++            try:
++                obj = json.loads(content)
++            except Exception:
++                return content
++            if isinstance(obj, dict):
++                for key in ("content", "output", "stdout", "stderr", "text", "error"):
++                    val = obj.get(key)
++                    if isinstance(val, str) and val:
++                        return val
++            elif isinstance(obj, list):
++                return " ".join(_dead_end_text(p) for p in obj)
++        return content
++    if isinstance(content, list):
++        parts = []
++        for part in content:
++            if isinstance(part, dict):
++                parts.append(str(part.get("text") or part.get("content") or ""))
++            else:
++                parts.append(str(part))
++        return " ".join(p for p in parts if p)
++    return str(content or "")
++
++
++def _dead_end_hint(args: dict[str, Any]) -> str:
++    """One representative argument line for a tool call (command > path > query > first scalar)."""
++    for key in ("command", "cmd", "script", "path", "file_path", "file", "query", "url", "name"):
++        val = args.get(key)
++        if isinstance(val, str) and val.strip():
++            line = " ".join(val.strip().split())
++            return line[:90] + ("…" if len(line) > 90 else "")
++    for val in args.values():
++        if isinstance(val, str) and val.strip():
++            line = " ".join(val.strip().split())
++            return line[:60] + ("…" if len(line) > 60 else "")
++    return ""
++
++
++def _dead_end_signature(text: str) -> str:
++    """Short failure reason, or ``\"\"`` when the payload shows no real failure."""
++    if not text:
++        return ""
++    for label, pattern in _DEAD_ENDS_FAILURE_PATTERNS:
++        m = pattern.search(text)
++        if not m:
++            continue
++        if label == "exit":
++            return f"exit code {m.group(1)}"
++        if label == "traceback":
++            tail = ""
++            for line in text[m.end():].splitlines():
++                line = line.strip()
++                if line and not line.startswith(("File ", "  ", ":", ")", "]")):
++                    tail = line[:100]
++                    break
++            return f"Traceback · {tail}" if tail else "Traceback"
++        if label == "exception":
++            msg = (m.group(1) or "").strip().strip('",\'')
++            head = text[m.start():m.start() + 40].split(":")[0].strip()
++            return f"{head} · {msg[:100]}" if msg else head
++        if label == "excepthdr":
++            return m.group(1)
++        return " ".join(m.group(1).split())[:110]
++    return ""
++
++
++def _build_dead_ends(turns: list[dict[str, Any]]) -> str:
++    """Harvest FAILED tool attempts from the compacted region — LLM-free, deterministic.
++
++    Negative knowledge (which approaches were already proven wrong) is the one thing a
++    narrative summary reliably drops, and re-running a dead path is a pure token waste.
++    Mirrors TDAM's ``status: blocked`` tombstone nodes, kept mechanical so it cannot
++    hallucinate a failure that never happened.
++    """
++    if not turns:
++        return ""
++    pending: dict[str, tuple[str, str]] = {}
++    order: list[tuple[str, str]] = []
++    reasons: dict[tuple[str, str], str] = {}
++    counts: dict[tuple[str, str], int] = {}
++    for msg in turns:
++        role = msg.get("role")
++        if role == "assistant":
++            for tc in msg.get("tool_calls") or []:
++                fn = _tc_get(tc, "function", {}) or {}
++                name = str(_tc_get(fn, "name") or "tool")
++                hint = _dead_end_hint(_json_dict(_tc_get(fn, "arguments")) or {})
++                pending[str(_tc_get(tc, "id") or "")] = (name, hint)
++        elif role == "tool":
++            cid = str(msg.get("tool_call_id") or "")
++            name, hint = pending.get(cid, (str(msg.get("tool_name") or "tool"), ""))
++            if not name or name in ("tool_call", "tool"):
++                name = "unknown-tool"
++            if name in _DEAD_ENDS_OBSERVER_TOOLS:
++                continue
++            why = _dead_end_signature(_dead_end_text(msg.get("content")))
++            if not why:
++                continue
++            key = (name, hint)
++            if key in counts:
++                counts[key] += 1
++                continue
++            counts[key] = 1
++            reasons[key] = why
++            order.append(key)
++    if not order:
++        return ""
++    lines: list[str] = []
++    used = 0
++    for key in order[:_DEAD_ENDS_MAX_ITEMS]:
++        name, hint = key
++        count = counts[key]
++        line = f"- `{name}`" + (f" `{hint}`" if hint else "") + f" → {reasons[key]}"
++        if count > 1:
++            line += f" ({count}x)"
++        if used + len(line) > _DEAD_ENDS_MAX_CHARS:
++            break
++        lines.append(line)
++        used += len(line)
++    if not lines:
++        return ""
++    return (
++        "\n\n" + _LEAN_DEAD_ENDS_HEADING + "\n"
++        "Failed tool calls from the compacted region. These paths are ALREADY PROVEN not to work — "
++        "change the approach (or recover the full output with session_search) before retrying any of them.\n"
++        + "\n".join(lines)
++    )
++
++
+ # Message-count window (distinct from the token-based tail boundary) in which a
+ # just-loaded skill_view body must survive the Phase-1 prune.
+ # A skill_view call within this many trailing messages counts as "just loaded": its full instruction body
+@@ -3579,6 +3743,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+         if getattr(self, "tail_mode", "lean") != "lean":
+             return summary
+         for heading, build in (
++            (_LEAN_DEAD_ENDS_HEADING, lambda: _redact_compaction_text(_build_dead_ends(turns_to_summarize))),
+             (_LEAN_ANCHOR_HEADING, lambda: _redact_compaction_text(_build_anchor_index(turns_to_summarize))),
+             (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize))),
+             (_LEAN_RECOVERY_HEADING, lambda: _build_recovery_footer(getattr(self, "_session_id", "") or "", len(turns_to_summarize))),

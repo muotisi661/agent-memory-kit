@@ -202,14 +202,14 @@ amk.py boot --vault "$VAULT" --query "上次那个部署脚本放哪了"
 ## 目录
 
 ```
-docs/       方法论：架构、写入协议、升降级、启动协议、维护、反模式、接入、迁移、Obsidian 分支
+docs/       方法论：架构、写入协议、升降级、启动协议、维护、反模式、接入、迁移、Obsidian 分支、死路账本
 scripts/    amk.py 单文件 CLI
 adapters/   Hermes desktop 接入片段：SOUL 协议、cron 提示词、L0 示例
-examples/   脱敏样例 vault，可直接 lint 跑通
+examples/   脱敏样例 vault，可直接 lint 跑通；patches/ 下有认知墓碑（Dead Ends）参考补丁
 ```
 
 建议阅读顺序：`README` → `docs/01` → `docs/03` → `docs/02` → `docs/07`
-→（选了 Obsidian 的话）`docs/09` → 其余按需。
+→（选了 Obsidian 的话）`docs/09` →（长会话场景）`docs/10` → 其余按需。
 
 ## License
 
