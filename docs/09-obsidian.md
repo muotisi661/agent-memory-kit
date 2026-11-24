@@ -268,6 +268,20 @@ qmd query "一个只有语义相关、字面不匹配的查询"   # 能命中才
 
 Smart Connections 同理，抽查 `.smart-env/multi/*.ajson` 里的 `vec` 是否非空、维度是否为 768。
 
+### 坑 3.5 · 索引"更新过了"≠ 索引是干净的
+
+`qmd update` 只保证**文档表**跟上了磁盘，向量表里还留着上一版内容切出来的 chunk —— 也就是孤儿向量。
+它们不在任何文档下，但向量检索取候选时**不 JOIN 文档表**（sqlite-vec 的 JOIN 会永久挂死），
+先取 `k*3` 个候选再回查，所以孤儿照样挤进 top-k。
+
+实测：一次日常维护（43 个文档变动）产生 **117 个孤儿 chunk**；`qmd cleanup` 之后有效向量
+505 → **388**，索引 14 MB。
+
+**固定三步**：`qmd update && qmd embed && qmd cleanup`。
+验收看 `qmd status`：`Pending` 必须是 0，`Vectors` 应从 embed 结束时的虚高值回落到 cleanup 后的真实值。
+
+---
+
 ### 坑 4 · Obsidian 的删除进回收站，智能体的删除是永久的
 
 | 操作方 | 删除行为 |
