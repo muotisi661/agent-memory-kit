@@ -62,7 +62,17 @@ facts / procedures 必填 `verified: YYYY-MM-DD`，按变化速度三档复核�
 **sessions.auto_prune 必须保持 false，retention_days 必须 ≥36500**（100 年）：Hermes 的 cutoff 是
 `now - retention_days*86400`，**`0` 不是"关闭"而是"所有已结束会话立即到期"** —— 实测 `0` 会删
 1066 个会话、`90` 会删 510 个、`36500` 删 0 个。这是 state.db 证据源的生命线，动它之前先跑
-`amk.py lint`（检查项 `E_AUTO_PRUNE_ON`）。
+`amk.py lint --layout flat`（检查项 `E_AUTO_PRUNE_ON`）。
+
+日常健康度（真实库是 `vault/agent-memory/` 扁平结构，不要用默认的 nested）：
+
+```bash
+amk.py stats --vault "<VAULT>" --layout flat   # 各层文件数/字节 + L0 双配额占用
+amk.py lint  --vault "<VAULT>" --layout flat   # frontmatter/标签/死链/L0/auto_prune
+```
+
+`flat` 模式下 L0 读 `%LOCALAPPDATA%\hermes\memories\{MEMORY,USER}.md`，两个文件**各自有配额**
+（2200 / 1375），任一个超 85% 就是错误，不是把两者相加除 2200。
 
 ### 纠正与冲突
 

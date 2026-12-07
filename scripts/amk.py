@@ -45,6 +45,33 @@ L1_SUBDIRS = [
     "context-snapshots",
 ]
 
+# flat 布局：真实库是 vault/agent-memory/{facts,procedures,...}，L0 在 Hermes 配置目录里
+FLAT_DIR = "agent-memory"
+FLAT_SUBDIRS = ["facts", "procedures", "user-profiles", "session-notes", "context-snapshots", "patches"]
+DEFAULT_USER_LIMIT = 1375     # USER.md 的独立配额（MEMORY.md 用 DEFAULT_LIMIT=2200）
+
+
+def l0_paths(args):
+    """返回 (MEMORY.md, USER.md)。flat 布局默认取 Hermes 配置目录下的 memories/。"""
+    if getattr(args, "l0_path", None):
+        mem = Path(args.l0_path).expanduser()
+    else:
+        mem = default_config_path().parent / "memories" / "MEMORY.md"
+    return mem, mem.parent / "USER.md"
+
+
+def l0_usage(args):
+    """L0 逐文件占用（正文，不含 frontmatter）。MEMORY 和 USER 各自有独立配额。"""
+    mem, user = l0_paths(args)
+    lim = getattr(args, "limit", DEFAULT_LIMIT) or DEFAULT_LIMIT
+    ulim = getattr(args, "user_limit", DEFAULT_USER_LIMIT) or DEFAULT_USER_LIMIT
+    out = []
+    for p, l in ((mem, lim), (user, ulim)):
+        if p.exists():
+            _, body = split_frontmatter(read_text(p))
+            out.append((p.name, len(body.strip()), l))
+    return out, mem.parent
+
 # 标准标签词表（lint 用来提醒，不强制失败）
 CANON_TAGS = {
     "user", "profile", "config", "fact", "workflow", "procedure",
@@ -657,7 +684,8 @@ def cmd_lint(args):
         print(f"vault 不存在：{vault}")
         return 2
     c = use_color()
-    files = md_files(vault, [MEMORY_DIR, KERNEL_DIR])
+    layout = getattr(args, "layout", "nested")
+    files = md_files(vault, [FLAT_DIR]) if layout == "flat" else md_files(vault, [MEMORY_DIR, KERNEL_DIR])
     all_names = {p.stem.lower() for p in md_files(vault)}
     all_names |= {p.name.lower() for p in md_files(vault)}
 
@@ -713,31 +741,45 @@ def cmd_lint(args):
                 manual.append(rel)
 
     # 6) L0 占用率
-    kernel = vault / KERNEL_DIR / "KERNEL.md"
-    usage = 0
-    if kernel.exists():
-        fm, body = split_frontmatter(read_text(kernel))
-        limit = args.limit
-        if fm:
-            m = re.search(r"^limit\s*:\s*(\d+)", fm, re.MULTILINE)
-            if m:
-                limit = int(m.group(1))
-        # 只算实际注入的内容（正文 + 用户最小集），不算 frontmatter
-        user = vault / KERNEL_DIR / "user.md"
-        usage = len(body.strip())
-        if user.exists():
-            _, ub = split_frontmatter(read_text(user))
-            usage += len(ub.strip())
-        ratio = usage / limit * 100 if limit else 0
-        line = f"L0 占用：{usage}/{limit} 字符（{ratio:.0f}%）"
-        if ratio > 85:
-            errors.append(line + " — 超过 85%，执行 amk.py promote")
-        elif ratio > 70:
-            warns.append(line + " — 偏高")
+    if layout == "flat":
+        rows_l0, l0dir = l0_usage(args)
+        if not rows_l0:
+            warns.append(f"L0：{l0dir} 下没有 MEMORY.md（可用 --l0-path 指定）")
         else:
-            print(color("  " + line, C_DIM, c))
+            for name, n, l in rows_l0:
+                ratio = n / l * 100 if l else 0
+                line = f"L0 {name}：{n}/{l} 字符（{ratio:.0f}%）"
+                if ratio > 85:
+                    errors.append(line + " — 超过 85%，执行 amk.py promote")
+                elif ratio > 70:
+                    warns.append(line + " — 偏高")
+                else:
+                    print(color("  " + line, C_DIM, c))
     else:
-        errors.append(f"缺 {KERNEL_DIR}/KERNEL.md")
+        kernel = vault / KERNEL_DIR / "KERNEL.md"
+        if kernel.exists():
+            fm, body = split_frontmatter(read_text(kernel))
+            limit = args.limit
+            if fm:
+                m = re.search(r"^limit\s*:\s*(\d+)", fm, re.MULTILINE)
+                if m:
+                    limit = int(m.group(1))
+            # 只算实际注入的内容（正文 + 用户最小集），不算 frontmatter
+            user = vault / KERNEL_DIR / "user.md"
+            usage = len(body.strip())
+            if user.exists():
+                _, ub = split_frontmatter(read_text(user))
+                usage += len(ub.strip())
+            ratio = usage / limit * 100 if limit else 0
+            line = f"L0 占用：{usage}/{limit} 字符（{ratio:.0f}%）"
+            if ratio > 85:
+                errors.append(line + " — 超过 85%，执行 amk.py promote")
+            elif ratio > 70:
+                warns.append(line + " — 偏高")
+            else:
+                print(color("  " + line, C_DIM, c))
+        else:
+            errors.append(f"缺 {KERNEL_DIR}/KERNEL.md")
 
     # 7) 空向量抽查（存在 .smart-env 时才查）
     se = vault / ".smart-env" / "multi"
@@ -1110,44 +1152,72 @@ def cmd_promote(args):
 
 def cmd_stats(args):
     vault = Path(args.vault).expanduser().resolve()
+    layout = getattr(args, "layout", "nested")
     c = use_color()
     rows = []
-    for sub in [KERNEL_DIR] + [f"{MEMORY_DIR}/{s}" for s in L1_SUBDIRS] + ["archive"]:
-        p = vault / sub
-        if not p.exists():
-            rows.append((sub, 0, 0))
-            continue
-        fs = [f for f in p.rglob("*.md")]
-        rows.append((sub, len(fs), sum(f.stat().st_size for f in fs)))
+    if layout == "flat":
+        root = vault / FLAT_DIR
+        for sub in FLAT_SUBDIRS:
+            p = root / sub
+            fs = sorted(p.rglob("*.md")) if p.exists() else []
+            rows.append((f"{FLAT_DIR}/{sub}", len(fs), sum(f.stat().st_size for f in fs)))
+        root_md = sorted(root.glob("*.md")) if root.exists() else []
+        if root_md:
+            rows.append((f"{FLAT_DIR}/*.md", len(root_md), sum(f.stat().st_size for f in root_md)))
+    else:
+        for sub in [KERNEL_DIR] + [f"{MEMORY_DIR}/{s}" for s in L1_SUBDIRS] + ["archive"]:
+            p = vault / sub
+            if not p.exists():
+                rows.append((sub, 0, 0))
+                continue
+            fs = [f for f in p.rglob("*.md")]
+            rows.append((sub, len(fs), sum(f.stat().st_size for f in fs)))
 
-    print(f"记忆库：{vault}\n")
+    print(f"记忆库：{vault}" + ("（flat 布局）" if layout == "flat" else ""))
+    print()
     print(f"{'目录':<32}{'文件':>6}{'字节':>10}")
     print("-" * 48)
     for name, n, size in rows:
         print(f"{name:<32}{n:>6}{size:>10}")
+    print("-" * 48)
+    print(f"{'合计':<32}{sum(r[1] for r in rows):>6}{sum(r[2] for r in rows):>10}")
 
-    kernel = vault / KERNEL_DIR / "KERNEL.md"
-    if kernel.exists():
-        fm, body = split_frontmatter(read_text(kernel))
-        limit = DEFAULT_LIMIT
-        if fm:
-            m = re.search(r"^limit\s*:\s*(\d+)", fm, re.MULTILINE)
-            if m:
-                limit = int(m.group(1))
-        usage = len(body.strip())
-        user = vault / KERNEL_DIR / "user.md"
-        if user.exists():
-            _, ub = split_frontmatter(read_text(user))
-            usage += len(ub.strip())
-        ratio = usage / limit * 100
-        bar_n = int(ratio / 5)
-        bar = "█" * bar_n + "·" * (20 - bar_n)
-        col = C_GRN if ratio <= 70 else (C_YEL if ratio <= 85 else C_RED)
+    limit = getattr(args, "limit", DEFAULT_LIMIT) or DEFAULT_LIMIT
+    if layout == "flat":
+        rows_l0, l0dir = l0_usage(args)
         print()
-        print(f"L0 占用 [{bar}] {usage}/{limit} = {color(f'{ratio:.0f}%', col, c)}")
+        if not rows_l0:
+            print(f"L0：未找到（{l0dir}），用 --l0-path 指定 MEMORY.md")
+        else:
+            for name, n, l in rows_l0:
+                ratio = n / l * 100 if l else 0
+                bar_n = min(20, int(ratio / 5))
+                bar = "█" * bar_n + "·" * (20 - bar_n)
+                col = C_GRN if ratio <= 70 else (C_YEL if ratio <= 85 else C_RED)
+                print(f"L0 {name:<10}[{bar}] {n}/{l} = {color(f'{ratio:.0f}%', col, c)}")
+            print(f"  来源: {l0dir}")
+    else:
+        kernel = vault / KERNEL_DIR / "KERNEL.md"
+        if kernel.exists():
+            fm, body = split_frontmatter(read_text(kernel))
+            if fm:
+                m = re.search(r"^limit\s*:\s*(\d+)", fm, re.MULTILINE)
+                if m:
+                    limit = int(m.group(1))
+            usage = len(body.strip())
+            user = vault / KERNEL_DIR / "user.md"
+            if user.exists():
+                _, ub = split_frontmatter(read_text(user))
+                usage += len(ub.strip())
+            ratio = usage / limit * 100
+            bar_n = int(ratio / 5)
+            bar = "█" * bar_n + "·" * (20 - bar_n)
+            col = C_GRN if ratio <= 70 else (C_YEL if ratio <= 85 else C_RED)
+            print()
+            print(f"L0 占用 [{bar}] {usage}/{limit} = {color(f'{ratio:.0f}%', col, c)}")
 
     # 最近修改
-    all_md = md_files(vault, [KERNEL_DIR, MEMORY_DIR])
+    all_md = md_files(vault, [FLAT_DIR]) if layout == "flat" else md_files(vault, [KERNEL_DIR, MEMORY_DIR])
     if all_md:
         recent = sorted(all_md, key=lambda f: f.stat().st_mtime, reverse=True)[:5]
         print("\n最近更新：")
@@ -2083,6 +2153,10 @@ def build_parser():
     sp.add_argument("--quiet", action="store_true", help="只在有错误时输出")
     sp.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
     sp.add_argument("--config", help="Hermes config.yaml 路径（默认按平台探测，用于 auto_prune 检查）")
+    sp.add_argument("--layout", choices=["nested", "flat"], default="nested",
+                    help="nested：kernel/+memory/（默认）；flat：agent-memory/ 扁平结构")
+    sp.add_argument("--l0-path", help="L0 MEMORY.md 路径（flat 模式用，默认 Hermes 配置目录下的 memories/MEMORY.md）")
+    sp.add_argument("--user-limit", type=int, default=DEFAULT_USER_LIMIT, help="USER.md 的字符上限（默认 1375）")
     sp.set_defaults(func=cmd_lint)
 
     sp = sub.add_parser("boot", help="生成会话启动上下文包")
@@ -2103,6 +2177,11 @@ def build_parser():
 
     sp = sub.add_parser("stats", help="各层统计")
     add_vault(sp)
+    sp.add_argument("--layout", choices=["nested", "flat"], default="nested",
+                    help="nested：kernel/+memory/（默认）；flat：agent-memory/ 扁平结构")
+    sp.add_argument("--l0-path", help="L0 MEMORY.md 路径（flat 模式用）")
+    sp.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="MEMORY.md 字符上限（默认 2200）")
+    sp.add_argument("--user-limit", type=int, default=DEFAULT_USER_LIMIT, help="USER.md 字符上限（默认 1375）")
     sp.set_defaults(func=cmd_stats)
 
     sp = sub.add_parser("archive", help="把文件归档到 archive/YYYY-MM/")
