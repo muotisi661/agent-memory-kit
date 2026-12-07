@@ -1503,13 +1503,34 @@ def classify_fact_type(body: str) -> str:
 # Phase 3：只抽「可机械比较」的声明（端口 / 版本），用于和证据做值比对
 # 分隔符必须容忍 Markdown 语法：`| 端口 | 9900 |`（表格）、`**版本**：v4.5.3`（粗体）。
 # 初版只写了 [\s:：=是为]，实测在真库漏抽 5/8 条声明 —— 这是假阴性，比误报更危险。
+# port 必须带词边界：否则 `hindsight-export-2026-06-30` 里的 "export" 会被当成端口键，
+# 把年份 2026 抽成端口值（实测）。
 _SEP = r"[\s|*:：=是为\-—~`'\"]{0,8}"
+_KEYS = {
+    "端口": r"(?:端口|(?<![A-Za-z])port(?![A-Za-z]))",
+    "版本": r"(?:版本|(?<![A-Za-z])version(?![A-Za-z]))",
+}
 # 同一句的切分符：中文标点 + 换行 + 字面反斜杠n / 反斜杠r（消息里的换行常是 JSON 转义的）
 SEG_SPLIT = re.compile("[。；;！!？?" + chr(10) + "]|" + chr(92) * 2 + "[nr]")
 CLAIM_PATTERNS = [
-    ("端口", re.compile(r"(?:端口|port)\s*(?:号)?" + _SEP + r"(\d{2,5})", re.IGNORECASE)),
-    ("版本", re.compile(r"(?:版本|version)" + _SEP + r"(v?\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("端口", re.compile(_KEYS["端口"] + r"\s*(?:号)?" + _SEP + r"(\d{2,5})", re.IGNORECASE)),
+    ("版本", re.compile(_KEYS["版本"] + _SEP + r"(v?\d+\.\d+\.\d+)", re.IGNORECASE)),
 ]
+_IPPORT_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?=:)")
+
+
+def strip_ipliteral(text: str) -> str:
+    """`127.0.0.1:7890` → `:7890`。端口值不能取到 IP 的第一段（实测取到 127）。"""
+    return _IPPORT_RE.sub("", text)
+
+
+def is_year_like(val: str, text: str, end: int) -> bool:
+    """2026 这类 4 位数字后面跟 - / . 或「年」→ 是年份不是端口。"""
+    if len(val) != 4 or not val.isdigit():
+        return False
+    if not (1900 <= int(val) <= 2100):
+        return False
+    return text[end:end + 1] in ("-", "/", ".", "年", "月")
 
 
 def claim_subject(line: str):
@@ -1581,6 +1602,9 @@ def extract_claims(body: str, note_stem: str = None):
             if len(ms) != 1:
                 continue
             m = ms[0]
+            # 2026 这类年份不是端口（`hindsight-export-2026-06-30` 实测被抽成端口）
+            if key == "端口" and is_year_like(m.group(1), line, m.end()):
+                continue
             subj = claim_subject(line)
             # 主语就是值本身（如「- 版本 v0.3.1」抽到 v0.3.1）→ 没有主语可用
             if subj and subj.strip() == m.group(1):
@@ -1786,11 +1810,14 @@ def cmd_dream(args):
                             # 会把 URL 里的仓库名和 GitHub 的 443 绑在一起（实测踩到）。
                             subj = claim["subject"]
                             vpat = dict(CLAIM_PATTERNS)[claim["key"]]
+                            scan = strip_ipliteral(msg["content"])
                             hit = None
-                            for vm in vpat.finditer(msg["content"]):
+                            for vm in vpat.finditer(scan):
                                 if vm.group(1) == claim["value"]:
                                     continue
-                                prefix = msg["content"][max(0, vm.start() - 80): vm.start()]
+                                if claim["key"] == "端口" and is_year_like(vm.group(1), scan, vm.end()):
+                                    continue
+                                prefix = scan[max(0, vm.start() - 80): vm.start()]
                                 # 只看同一句内的主语：跨句会绑错（实测「mihomo 透明代理…。1. 探测…端口 22」）
                                 # 消息里的换行常是字面 \n（JSON 转义），必须一起切
                                 seg = SEG_SPLIT.split(prefix)[-1]
@@ -1817,7 +1844,7 @@ def cmd_dream(args):
                                             "claim": claim, "entity": e,
                                             "session_id": c["sid"], "message_id": msg["message_id"],
                                             "role": msg["role"], "ts": msg["ts"],
-                                            "excerpt": msg["content"][s0: hit.end() + 150].replace("\n", " ").strip(),
+                                            "excerpt": scan[s0: hit.end() + 150].replace("\n", " ").strip(),
                                             "found_value": found[0],
                                             "proposed_edit": {
                                                 "old": claim["raw"],
