@@ -12,10 +12,13 @@ amk.py — Agent Memory Kit 命令行工具
 from __future__ import annotations
 
 import argparse
+import atexit
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -280,7 +283,8 @@ def open_state_db(db_path: Path):
     return con
 
 
-def fts_entity_hits(cur, entity: str, top: int = 3, before_ts=None, exclude_sources=("cron", "subagent")):
+def fts_entity_hits(cur, entity: str, top: int = 3, before_ts=None,
+                    exclude_sources=("cron", "subagent"), after_ts=None):
     """查一个实体的命中：返回 (总条数, 会话数, [(session_id, 命中条数), ...])。
 
     角色过滤：NOT IN ('assistant', 'session_meta') —— assistant 占命中的 52~55%，
@@ -295,6 +299,9 @@ def fts_entity_hits(cur, entity: str, top: int = 3, before_ts=None, exclude_sour
     if before_ts is not None:
         conds.append("s.started_at < ?")
         p1.append(before_ts)
+    if after_ts is not None:
+        conds.append("s.started_at >= ?")
+        p1.append(after_ts)
     if exclude_sources:
         conds.append("s.source NOT IN (" + ",".join("?" * len(exclude_sources)) + ")")
         p1.extend(exclude_sources)
@@ -1377,6 +1384,590 @@ def cmd_audit_entities(args):
     return 0
 
 
+# ---------------------------------------------------------------- dream 核心
+
+DREAM_DEFAULT_OUT = "<PROJECT_DIR>/dream-output"
+DREAM_TMP_NAME = ".tmp"
+LOCK_NAME = ".dream-lock"
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def dream_safe_write(path: Path, text: str, tmp_dir: Path) -> None:
+    """原子写：tmp 落在 dream-output/.tmp/，同卷 os.replace，跨卷 shutil.move。
+
+    物理保证：本函数（以及整个 dream 代码路径）拒绝任何指向 agent-memory/ 的目标。
+    """
+    if "agent-memory" in str(path).replace("\\", "/"):
+        raise RuntimeError(f"dream 不得写 agent-memory/：{path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_dir / f"{path.name}.{os.getpid()}.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        if path.parent.stat().st_dev != tmp.stat().st_dev:
+            raise OSError("cross-device")
+        os.replace(tmp, path)
+    except OSError:
+        shutil.move(str(tmp), str(path))
+        if not path.exists():
+            raise
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+class DreamLock:
+    """`.dream-lock`：写入 {pid, start_time, vault}，正常/异常(可捕获)退出都删除。
+
+    已知边界：`kill -9` 由内核直接终止进程，finally 与 atexit 都不会执行 —— 锁会残留。
+    下次 dream 启动或 dream-status 会检测 pid 是否存活，残留时提示「可安全删除」并自动接管。
+    """
+
+    def __init__(self, vault: Path):
+        self.path = vault / LOCK_NAME
+        self.payload = {"pid": os.getpid(),
+                        "start_time": datetime.now().isoformat(timespec="seconds"),
+                        "vault": str(vault)}
+        self._registered = False
+
+    def acquire(self) -> bool:
+        if self.path.exists():
+            old = {}
+            try:
+                old = json.loads(self.path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            pid = old.get("pid")
+            if pid and int(pid) != os.getpid() and _pid_alive(pid):
+                print(f"❌ 已有 dream 在运行（pid {pid}，开始于 {old.get('start_time')}）")
+                return False
+            print(f"⚠ 发现残留锁（pid {pid} 已不存在），自动接管")
+        self.path.write_text(json.dumps(self.payload, ensure_ascii=False), encoding="utf-8")
+        atexit.register(self.release)
+        for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
+            if sig is None:
+                continue
+            try:
+                signal.signal(sig, self._on_signal)
+            except (ValueError, OSError):
+                pass
+        self._registered = True
+        return True
+
+    def _on_signal(self, signum, frame):
+        self.release()
+        sys.exit(130)
+
+    def release(self):
+        try:
+            if self.path.exists():
+                self.path.unlink()
+                print("🔓 已释放 .dream-lock")
+        except OSError:
+            pass
+
+
+# Phase 1：按结构判 fact_type（本次只记录，不参与判定，等 C 方案再分流）
+def classify_fact_type(body: str) -> str:
+    rows = re.findall(r"^\s*\|.+\|\s*$", body, re.MULTILINE)
+    ids = len(re.findall(r"\b[a-f0-9]{10,16}\b", body))
+    paths = len(re.findall(r"[A-Za-z]:[\\/]|(?:^|[\s(`])/[\w.\-]+/[\w.\-]+", body))
+    if len(rows) >= 4 and (ids >= 2 or paths >= 3):
+        return "config_list"
+    if re.search(r"^\s*\d+[.、]\s+\S", body, re.MULTILINE) or \
+       re.search(r"^#{1,3}\s*(步骤|操作|流程|怎么做)", body, re.MULTILINE):
+        return "procedure"
+    if re.search(r"踩坑|失败|报错|不生效|坑点|Error|failed|不通", body):
+        return "troubleshooting"
+    if rows or re.search(r"^\s*[-*]\s+`", body, re.MULTILINE):
+        return "reference"
+    return "unknown"
+
+
+# Phase 3：只抽「可机械比较」的声明（端口 / 版本），用于和证据做值比对
+CLAIM_PATTERNS = [
+    ("端口", re.compile(r"(?:端口|port)\s*(?:号)?\s*[:：=是为]?\s*(\d{2,5})", re.IGNORECASE)),
+    ("版本", re.compile(r"(?:版本|version)\s*[:：=是为]?\s*(v?\d+\.\d+\.\d+)", re.IGNORECASE)),
+]
+
+
+def claim_subject(line: str):
+    """claim 的主语（服务名/文件名），用于排除「证据里是另一个服务的端口」这类张冠李戴。"""
+    for e, kind in extract_entities(line):
+        if kind in ("code", "cn-ctx", "url", "path", "version", "hexid"):
+            return e.split("/")[-1].strip("`") or None
+    m = re.search(r"`([^`]{3,40})`", line)
+    return m.group(1) if m else None
+
+
+def extract_claims(body: str):
+    """返回 [{key, value, line, raw, subject}]。只收数值型声明。
+
+    subject 是硬要求：没有主语的 claim（如「检查端口 3001 是否开放」）不参与判定 ——
+    实测这条规则漏掉的代价是 5 条全错的 contradicted（3001 vs GitHub 的 443、
+    7890 vs 另一个 MCP 服务的 3000），正是「看似有据可查、实则张冠李戴」。
+    """
+    out = []
+    for i, line in enumerate(body.split("\n"), 1):
+        for key, pat in CLAIM_PATTERNS:
+            ms = list(pat.finditer(line))
+            # 一行里出现多个同类值 → 主语和值无法一一对应（实测会把 7890 和 443 混在一行里
+            # 判成「443 应该是 2222」），直接跳过该行这类 claim
+            if len(ms) != 1:
+                continue
+            m = ms[0]
+            subj = claim_subject(line)
+            # 主语就是值本身（如「- 版本 v0.3.1」抽到 v0.3.1）→ 没有主语可用
+            if subj and subj.strip() == m.group(1):
+                subj = None
+            out.append({"key": key, "value": m.group(1), "line": i,
+                        "raw": line.strip()[:160], "subject": subj})
+    return out
+
+
+def values_of_key(content: str, key: str):
+    for k, pat in CLAIM_PATTERNS:
+        if k == key:
+            return pat.findall(content)
+    return []
+
+
+def subj_in(text: str, subj: str) -> bool:
+    """主语按词边界匹配：mihomo 不能命中 mihomo_test（实测踩到，把测试实例的 7899 当成主配置）。"""
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(subj) + r"(?![A-Za-z0-9_])",
+                     text, re.IGNORECASE) is not None
+
+
+def entity_evidence_messages(cur, entity: str, sid: str, limit: int = 20, require_key=None):
+    """取某会话里命中该实体的具体消息（tool/user），带 excerpt。
+
+    排序：tool 优先（实测输出可信），再按时间新到旧。
+    require_key：只保留可能含该键值的消息（SQL 预筛，避免把 40 条命中全拉进内存）。
+    """
+    expr = '"' + entity + '"'
+    extra = ""
+    if require_key == "端口":
+        extra = " AND (m.content LIKE '%端口%' OR m.content LIKE '%port%')"
+    elif require_key == "版本":
+        extra = " AND (m.content LIKE '%版本%' OR m.content LIKE '%version%')"
+    cur.execute(
+        f"""SELECT m.id, m.role, m.timestamp, m.content FROM messages_fts_trigram f
+           JOIN messages m ON m.id = f.rowid
+           WHERE f.messages_fts_trigram MATCH ?
+             AND m.session_id = ? AND m.role NOT IN ('assistant', 'session_meta'){extra}
+           ORDER BY (m.role = 'tool') DESC, m.timestamp DESC LIMIT ?""",
+        (expr, sid, limit),
+    )
+    out = []
+    for mid, role, ts, content in cur.fetchall():
+        content = content or ""
+        idx = content.find(entity)
+        if idx < 0:
+            idx = 0
+        s = max(0, idx - 120)
+        excerpt = content[s: idx + len(entity) + 160].replace("\n", " ").strip()
+        out.append({"message_id": mid, "role": role, "ts": ts,
+                    "excerpt": excerpt, "content": content})
+    return out
+
+
+def parse_lookback(s) -> float:
+    """'30d' → 30；'7' → 7；'12h' → 0.5；'0'/'' → 0（不限）。"""
+    s = (s or "").strip().lower()
+    if not s or s in ("0", "all"):
+        return 0.0
+    m = re.match(r"(\d+(?:\.\d+)?)\s*([dhm]?)", s)
+    if not m:
+        return 0.0
+    n = float(m.group(1))
+    return n * {"d": 1.0, "h": 1 / 24, "m": 1 / 1440}[m.group(2) or "d"]
+
+
+def cmd_dream(args):
+    vault = Path(args.vault).expanduser().resolve()
+    out_root = Path(args.out).expanduser().resolve()
+    tmp_dir = out_root / DREAM_TMP_NAME
+    db_path = Path(args.state_db).expanduser() if args.state_db else default_config_path().parent / "state.db"
+    if not db_path.exists():
+        print(f"state.db 不存在：{db_path}")
+        return 2
+    l0_path = Path(args.l0_path).expanduser() if args.l0_path else default_config_path().parent / "memories" / "MEMORY.md"
+    mem_root = vault / "agent-memory"
+
+    lock = DreamLock(vault)
+    if not lock.acquire():
+        return 1
+    con = None
+    try:
+        # ── Phase 1 Orient
+        index_path = mem_root / "index.md"
+        known = []
+        if index_path.exists():
+            known = re.findall(r"\[\[([^\]]+)\]\]", read_text(index_path))
+        l0_chars = 0
+        if l0_path.exists():
+            l0_chars = len(read_text(l0_path))
+        print(f"Phase 1 Orient: 索引条目 {len(known)} 个 · L0 {l0_chars} 字符 ({l0_path.name})")
+
+        # ── Phase 2 Gather
+        con = open_state_db(db_path)
+        cur = con.cursor()
+        before_ts = datetime.now().timestamp() - args.exclude_recent_hours * 3600 if args.exclude_recent_hours > 0 else None
+        lb_days = parse_lookback(args.lookback)
+        after_ts = datetime.now().timestamp() - lb_days * 86400 if lb_days > 0 else None
+        if after_ts:
+            print(f"  lookback: 只看最近 {lb_days:g} 天内的会话")
+        excl_src = tuple(s.strip() for s in args.exclude_sources.split(",") if s.strip())
+        cnt_cache, copy_cache = {}, {}
+
+        targets = []
+        for sub in ("facts", "procedures"):
+            d = mem_root / sub
+            if not d.exists():
+                continue
+            for p in sorted(d.glob("*.md")):
+                if args.only and args.only not in p.name:
+                    continue
+                fm, body = split_frontmatter(read_text(p))
+                verified, age = None, None
+                if fm:
+                    m = re.search(r"^verified\s*:\s*(\d{4}-\d{2}-\d{2})", fm, re.MULTILINE)
+                    if m:
+                        verified = m.group(1)
+                        try:
+                            age = (date.today() - datetime.strptime(verified, "%Y-%m-%d").date()).days
+                        except ValueError:
+                            age = None
+                if args.only_expired and age is not None and age <= args.max_age_days:
+                    continue
+                targets.append({"path": p, "verified": verified, "age": age, "body": body})
+
+        items, counters = [], {"contradicted": 0, "stale": 0, "unverifiable": 0}
+        for t in targets:
+            rel = t["path"].relative_to(vault).as_posix()
+            note_ts = None
+            if t["verified"]:
+                try:
+                    note_ts = datetime.strptime(t["verified"], "%Y-%m-%d").timestamp()
+                except ValueError:
+                    pass
+            ents = extract_entities(t["body"])
+            claims = extract_claims(t["body"])
+            ftype = classify_fact_type(t["body"])
+
+            # 实体数 <3 → unverifiable + low（D3/验收规则）
+            if len(ents) < 3:
+                items.append({"target": rel, "sha": sha256_file(t["path"]), "fact_type": ftype,
+                              "verified": t["verified"], "age": t["age"],
+                              "verdict": "unverifiable", "confidence": "low",
+                              "claim": None, "evidence": None,
+                              "note": f"实体数 {len(ents)} < 3"})
+                counters["unverifiable"] += 1
+                continue
+
+            best = None          # 候选 contradicted/stale
+            checked = 0
+            # 没有「端口/版本」声明 → 本版无法机械判定，直接 unverifiable（不浪费查询）
+            if not claims:
+                items.append({"target": rel, "sha": sha256_file(t["path"]), "fact_type": ftype,
+                              "verified": t["verified"], "age": t["age"],
+                              "verdict": "unverifiable", "confidence": "low",
+                              "claim": None, "evidence": None,
+                              "note": "无端口/版本声明，本版不判定"})
+                counters["unverifiable"] += 1
+                continue
+
+            for e, kind in ents:
+                try:
+                    total, nsess, rows, _ = fts_entity_hits(
+                        cur, e, top=10, before_ts=before_ts,
+                        exclude_sources=excl_src, after_ts=after_ts)
+                except Exception:
+                    continue
+                checked += 1
+                if not rows:
+                    continue
+                cands = []
+                for sid, hits, t0 in rows:
+                    if is_copying_session(cur, sid, t["path"].name, note_ts, copy_cache):
+                        continue
+                    cands.append({"sid": sid, "hits": hits, "t0": t0,
+                                  "density": hits / session_msg_count(cur, sid, cnt_cache)})
+                copy_only = False
+                if not cands:
+                    cands = [{"sid": s, "hits": h, "t0": t0,
+                              "density": h / session_msg_count(cur, s, cnt_cache)}
+                             for s, h, t0 in rows]
+                    copy_only = True
+                cands.sort(key=lambda x: -x["density"])
+                top = cands[:5]
+
+                for claim in claims:
+                    if not claim["subject"]:
+                        continue
+                    for c in top:
+                        msgs = entity_evidence_messages(cur, e, c["sid"], limit=20,
+                                                        require_key=claim["key"])
+                        for msg in msgs:
+                            # 键值对必须「主语 + 端口关键词 + 值」紧邻出现：
+                            # subject 要落在 port/端口 前面 80 字符内。仅靠「同一段窗口」
+                            # 会把 URL 里的仓库名和 GitHub 的 443 绑在一起（实测踩到）。
+                            subj = claim["subject"]
+                            vpat = dict(CLAIM_PATTERNS)[claim["key"]]
+                            hit = None
+                            for vm in vpat.finditer(msg["content"]):
+                                if vm.group(1) == claim["value"]:
+                                    continue
+                                prefix = msg["content"][max(0, vm.start() - 80): vm.start()]
+                                # 只看同一句内的主语：跨句会绑错（实测「mihomo 透明代理…。1. 探测…端口 22」）
+                                seg = re.split(r"[。；;！!？?\n]", prefix)[-1]
+                                if not subj_in(seg, subj):
+                                    continue
+                                hit = vm
+                                break
+                            if hit is None:
+                                continue
+                            found = [hit.group(1)]
+                            newer = (msg["ts"] or 0) > (note_ts or 0)
+                            if msg["role"] == "tool" or newer:
+                                verdict = "contradicted" if msg["role"] == "tool" else "stale"
+                                conf = "high" if (msg["role"] == "tool" and not copy_only) else "low"
+                                if copy_only:
+                                    conf = "low(抄写)"
+                                if best is None or (verdict == "contradicted" and best["verdict"] != "contradicted"):
+                                    s0 = max(0, hit.start() - 150)
+                                    best = {"verdict": verdict, "confidence": conf,
+                                            "claim": claim, "entity": e,
+                                            "session_id": c["sid"], "message_id": msg["message_id"],
+                                            "role": msg["role"], "ts": msg["ts"],
+                                            "excerpt": msg["content"][s0: hit.end() + 150].replace("\n", " ").strip(),
+                                            "found_value": found[0],
+                                            "proposed_edit": {
+                                                "old": claim["raw"],
+                                                "new": claim["raw"].replace(claim["value"], found[0], 1)}}
+                    if best and best["verdict"] == "contradicted" and best["confidence"] == "high":
+                        break
+                if best and best["verdict"] == "contradicted" and best["confidence"] == "high":
+                    break
+
+            if best:
+                item = {"target": rel, "sha": sha256_file(t["path"]), "fact_type": ftype,
+                        "verified": t["verified"], "age": t["age"],
+                        "verdict": best["verdict"], "confidence": best["confidence"],
+                        "claim": best["claim"],
+                        "proposed_edit": best["proposed_edit"],
+                        "evidence": {"entity": best["entity"],
+                                     "session_id": best["session_id"],
+                                     "message_id": best["message_id"],
+                                     "role": best["role"],
+                                     "timestamp": best["ts"],
+                                     "excerpt": best["excerpt"],
+                                     "found_value": best["found_value"]}}
+                counters[best["verdict"]] += 1
+            else:
+                item = {"target": rel, "sha": sha256_file(t["path"]), "fact_type": ftype,
+                        "verified": t["verified"], "age": t["age"],
+                        "verdict": "unverifiable",
+                        "confidence": "low" if checked else "low",
+                        "claim": None, "evidence": None,
+                        "note": f"扫了 {checked} 个实体，无对立值证据"}
+                counters["unverifiable"] += 1
+            items.append(item)
+
+        # ── Phase 4 Propose
+        for i, it in enumerate(items, 1):
+            it["id"] = f"p{i:03d}"
+            it["status"] = "pending"
+            it["applied_at"] = None
+
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+        run_dir = out_root / f"{date.today().isoformat()}-{run_id}"
+        manifest = {"version": 1, "run_id": run_id,
+                    "generated_at": datetime.now().isoformat(timespec="seconds"),
+                    "vault": str(vault), "state_db": str(db_path),
+                    "l0_path": str(l0_path),
+                    "params": {"max_age_days": args.max_age_days,
+                               "only_expired": bool(args.only_expired),
+                               "exclude_recent_hours": args.exclude_recent_hours,
+                               "exclude_sources": list(excl_src)},
+                    "stats": {"notes": len(items), **counters}, "items": items}
+
+        lines = [f"# dream 提案 — {date.today().isoformat()}", "",
+                 f"- run: `{run_id}`",
+                 f"- vault: `{vault}`",
+                 f"- state.db: `{db_path}`",
+                 f"- 扫描: **{len(items)} 篇** | contradicted **{counters['contradicted']}** · "
+                 f"stale **{counters['stale']}** · unverifiable **{counters['unverifiable']}**",
+                 "",
+                 "> 本目录只含提案。写入 L1 必须执行 `amk.py dream-apply <run-dir> --yes`，",
+                 "> 且 apply 会校验目标文件的 sha256 与生成提案时一致。", ""]
+        flagged = [it for it in items if it["verdict"] != "unverifiable"]
+        if flagged:
+            lines.append("## 需要人工判断的条目")
+            lines.append("")
+            for it in flagged:
+                ev = it["evidence"]
+                when = datetime.fromtimestamp(ev["timestamp"]).strftime("%Y-%m-%d %H:%M") if ev["timestamp"] else "?"
+                lines += [f"### {it['id']} `{it['target']}` — **{it['verdict']}** / {it['confidence']}",
+                          "",
+                          f"- fact_type: `{it['fact_type']}` · verified: `{it['verified']}`（{it['age']} 天前）",
+                          f"- 声称（第 {it['claim']['line']} 行）：`{it['claim']['raw']}`",
+                          f"- 证据：{when} `{ev['session_id']}` message #{ev['message_id']} (role={ev['role']})",
+                          f"  > {ev['excerpt'][:300]}",
+                          f"- 证据里的值：**{ev['found_value']}**（声称的是 {it['claim']['value']}）",
+                          f"- 建议改法：`{it['proposed_edit']['old']}` → `{it['proposed_edit']['new']}`",
+                          ""]
+        rest = [it for it in items if it["verdict"] == "unverifiable"]
+        if rest:
+            lines += ["## unverifiable（不产出提案）", "", "| id | 目标 | fact_type | 原因 |", "|---|---|---|---|"]
+            for it in rest:
+                lines.append(f"| {it['id']} | `{it['target']}` | {it['fact_type']} | {it.get('note','')} |")
+            lines.append("")
+
+        text_md = "\n".join(lines)
+        if args.dry_run:
+            print(text_md)
+            print(f"\n[dry-run] 未写文件。将写入：{run_dir}")
+        else:
+            dream_safe_write(run_dir / "manifest.json",
+                             json.dumps(manifest, ensure_ascii=False, indent=2), tmp_dir)
+            dream_safe_write(run_dir / "proposal.md", text_md, tmp_dir)
+            print(f"✔ 提案已写入 {run_dir}")
+            print(f"  contradicted {counters['contradicted']} · stale {counters['stale']} · "
+                  f"unverifiable {counters['unverifiable']}")
+        return 0
+    finally:
+        if con is not None:
+            con.close()
+        lock.release()
+
+
+def cmd_dream_apply(args):
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    mpath = run_dir / "manifest.json"
+    if not mpath.exists():
+        print(f"manifest 不存在：{mpath}")
+        return 2
+    manifest = json.loads(read_text(mpath))
+    vault = Path(manifest["vault"])
+    items = manifest["items"]
+    if args.only:
+        want = {s.strip() for s in args.only.split(",") if s.strip()}
+        items = [it for it in items if it["id"] in want]
+
+    todo = [it for it in items if it["status"] == "pending" and it.get("proposed_edit")]
+    if not todo:
+        print(f"没有 pending 且带 proposed_edit 的条目（{len(items)} 条已筛）")
+        return 0
+
+    # 第一轮：全部校验 sha256，任何一个不匹配就整体拒绝
+    bad = []
+    for it in todo:
+        target = vault / it["target"]
+        if not target.exists():
+            bad.append((it, "目标文件不存在"))
+            continue
+        cur_sha = sha256_file(target)
+        if cur_sha != it["sha"]:
+            bad.append((it, f"sha256 不匹配：磁盘 {cur_sha[:12]}… vs 提案 {it['sha'][:12]}…"))
+    if bad:
+        print("❌ 拒绝写入（目标文件在提案后被修改过）：")
+        for it, why in bad:
+            print(f"   {it['id']} {it['target']} — {why}")
+        return 1
+
+    print(f"{'[dry-run] ' if not args.yes else ''}待应用 {len(todo)} 条：\n")
+    for it in todo:
+        print(f"--- {it['id']} {it['target']} ({it['verdict']}/{it['confidence']})")
+        print(f"  - {it['proposed_edit']['old']}")
+        print(f"  + {it['proposed_edit']['new']}")
+    if not args.yes:
+        print("\n[dry-run] 未写入任何文件。加 --yes 才会真正写入。")
+        return 0
+
+    changed = []
+    for it in todo:
+        target = vault / it["target"]
+        text = read_text(target)
+        old, new = it["proposed_edit"]["old"], it["proposed_edit"]["new"]
+        if old not in text:
+            print(f"⚠ {it['id']} 目标行已不存在，跳过：{it['target']}")
+            it["status"] = "stale-evidence"
+            continue
+        # 这里是全项目唯一允许写 agent-memory/ 的代码路径（人工 --yes 触发），仍走原子替换
+        tmp = target.with_suffix(target.suffix + f".{os.getpid()}.tmp")
+        tmp.write_text(text.replace(old, new, 1), encoding="utf-8")
+        os.replace(tmp, target)
+        it["status"] = "applied"
+        it["applied_at"] = datetime.now().isoformat(timespec="seconds")
+        changed.append(it["target"])
+        print(f"✔ {it['id']} 已写入 {it['target']}")
+
+    dream_safe_write(mpath, json.dumps(manifest, ensure_ascii=False, indent=2),
+                     Path(manifest.get("out_tmp") or (run_dir / DREAM_TMP_NAME)))
+    print(f"\n改了 {len(changed)} 个文件：" + ("、".join(changed) if changed else "无"))
+    print("未做任何 git 操作。")
+
+    # 后续索引同步（Step 5 才实现，现在跳过）
+    try:
+        if "qmd-sync" in build_parser()._subparsers._group_actions[0].choices:
+            print("→ qmd-sync")
+        else:
+            raise KeyError
+    except Exception:
+        print("qmd-sync pending（Step 5 未实现），跳过")
+    return 0
+
+
+def cmd_dream_status(args):
+    out_root = Path(args.out).expanduser().resolve()
+    if not out_root.exists():
+        print(f"目录不存在：{out_root}")
+        return 0
+    runs = sorted([p for p in out_root.iterdir() if p.is_dir() and (p / "manifest.json").exists()],
+                  reverse=True)
+    if not runs:
+        print("还没有任何 dream 提案")
+        return 0
+    print(f"{'run':<40}{'生成时间':<21}{'条数':>5}{'pending':>9}{'applied':>9}{'其他':>7}")
+    for r in runs:
+        try:
+            m = json.loads(read_text(r / "manifest.json"))
+        except Exception:
+            continue
+        items = m.get("items", [])
+        pend = sum(1 for i in items if i.get("status") == "pending")
+        appl = sum(1 for i in items if i.get("status") == "applied")
+        print(f"{r.name:<40}{m.get('generated_at',''):<21}{len(items):>5}{pend:>9}{appl:>9}"
+              f"{len(items)-pend-appl:>7}")
+    # 锁状态
+    vault = Path(args.vault).expanduser().resolve()
+    lock = vault / LOCK_NAME
+    if lock.exists():
+        try:
+            info = json.loads(read_text(lock))
+        except Exception:
+            info = {}
+        alive = _pid_alive(info.get("pid"))
+        print(f"\n🔒 .dream-lock 存在：pid {info.get('pid')} "
+              f"({'运行中' if alive else '**进程已死 → 可安全删除**'})，开始于 {info.get('start_time')}")
+    else:
+        print("\n🔓 无 .dream-lock（没有 dream 在运行）")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def build_parser():
@@ -1443,6 +2034,37 @@ def build_parser():
     sp.add_argument("--exclude-sources", default="cron,subagent",
                     help="排除这些 source 的会话（默认 cron,subagent —— 自动运行的不算证据来源）")
     sp.set_defaults(func=cmd_audit_entities)
+
+    def add_dream_args(p, with_out=True):
+        add_vault(p)
+        if with_out:
+            p.add_argument("--out", default=DREAM_DEFAULT_OUT, help=f"提案输出根目录（默认 {DREAM_DEFAULT_OUT}）")
+        p.add_argument("--state-db", help="state.db 路径（默认与 Hermes config.yaml 同目录）")
+        p.add_argument("--l0-path", help="L0 文件路径（默认 memories/MEMORY.md）")
+
+    sp = sub.add_parser("dream", help="离线纠错：实体→证据→提案（只写 dream-output/，不写 L1）")
+    add_dream_args(sp)
+    sp.add_argument("--lookback", default="0", help="证据只取最近 N 天内的会话（30d / 7d / 0=不限）")
+    sp.add_argument("--only", help="只处理文件名含该子串的笔记")
+    sp.add_argument("--max-age-days", type=int, default=30, help="verified 超过这么多天算过期")
+    sp.add_argument("--all", dest="only_expired", action="store_false", help="不过滤 verified，扫全部")
+    sp.add_argument("--exclude-recent-hours", type=int, default=24,
+                    help="排除最近这么多小时内的会话（默认 24；0 = 不排除）")
+    sp.add_argument("--exclude-sources", default="cron,subagent",
+                    help="排除这些 source 的会话（默认 cron,subagent）")
+    sp.add_argument("--dry-run", action="store_true", help="只打印提案，不写文件")
+    sp.set_defaults(func=cmd_dream)
+
+    sp = sub.add_parser("dream-apply", help="应用提案：默认 dry-run，--yes 才写入（校验 sha256）")
+    sp.add_argument("run_dir", help="dream 输出目录（dream-output/<date>-<id>）")
+    sp.add_argument("--yes", action="store_true", help="真正写入（不加则只打印 diff）")
+    sp.add_argument("--only", help="只应用这些 id（逗号分隔，如 p001,p003）")
+    sp.set_defaults(func=cmd_dream_apply)
+
+    sp = sub.add_parser("dream-status", help="列出提案状态与 .dream-lock 情况")
+    add_vault(sp)
+    sp.add_argument("--out", default=DREAM_DEFAULT_OUT, help="提案输出根目录")
+    sp.set_defaults(func=cmd_dream_status)
 
     return p
 
