@@ -79,4 +79,6 @@ facts / procedures 必填 `verified: YYYY-MM-DD`，按变化速度三档复核�
 - 记忆是背景动作，不是汇报内容。
 - 没有值得记的新信息就什么都别写 —— **噪音比缺失更有害**，因为噪音会被当成事实执行。
 - 不要把密码、token、密钥写进任何记忆文件，也不要把它们提交进 git。
+- `.dream-lock` 存在时任何 git 提交都会被拒绝（`.git/hooks/pre-commit` 硬闸门）。这是设计意图，
+  不是故障；确认 dream 进程已死（`ps`/`tasklist` 查 lock 里的 pid）后再手动删除该文件。
 - L0 占用超过 85% 时提醒用户执行 `python scripts/amk.py promote --vault <vault>`，不要自己动手改。
