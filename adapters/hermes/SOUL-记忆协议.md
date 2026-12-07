@@ -92,3 +92,9 @@ amk.py lint  --vault "<VAULT>" --layout flat   # frontmatter/标签/死链/L0/au
 - `.dream-lock` 存在时任何 git 提交都会被拒绝（`.git/hooks/pre-commit` 硬闸门）。这是设计意图，
   不是故障；确认 dream 进程已死（`ps`/`tasklist` 查 lock 里的 pid）后再手动删除该文件。
 - L0 占用超过 85% 时提醒用户执行 `python scripts/amk.py promote --vault <vault>`，不要自己动手改。
+
+## 记忆与 dream 约束（2026-12-08）
+
+- **L0 位置**：`%LOCALAPPDATA%\hermes\memories\MEMORY.md` 和 `USER.md`。vault 里的 `agent-memory/` 是 L1，不要把两者混淆。
+- **dream 产物不得直接入 L1**：`dream-output/` 下的提案必须经 `amk.py dream-apply --yes` 应用；未经 apply 的 dream 草稿不得手动拷进 `agent-memory/`。
+- **凭据拒绝写入**：任何形似 `sk-`、`ghp_`、`AKIA`、`-----BEGIN` 的字符串、以及长度 ≥32 且含大小写与数字的随机串，一律不写入 L0/L1，只写「去哪查」的指针。
