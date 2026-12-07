@@ -27,6 +27,11 @@ DEFAULT_TARGET = 60           # promote 的目标占用率
 MAX_LINE = 120                # L0 单行长度线
 PROMOTE_LEN = 200             # 单条超过这个长度就该下沉
 
+# sessions.retention_days 的安全下限：Hermes 的 cutoff = now - retention_days*86400，
+# 0 不是"关闭"而是"全部已结束会话立即到期"（实测 0 → 删 1066 个会话，90 → 删 510 个）。
+# 唯一关闭开关是 sessions.auto_prune: false；这里再要求保留期长到无害，构成双保险。
+RETENTION_SAFE_MIN = 36500    # 100 年
+
 KERNEL_DIR = "kernel"
 MEMORY_DIR = "memory"
 L1_SUBDIRS = [
@@ -78,6 +83,75 @@ def read_text(p: Path) -> str:
 def write_text(p: Path, s: str) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(s, encoding="utf-8", newline="\n")
+
+
+def default_config_path() -> Path:
+    """Hermes 配置文件的默认位置（与 amk.py 自身无关，按平台探测）。"""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "hermes" / "config.yaml"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "hermes" / "config.yaml"
+    return Path.home() / ".config" / "hermes" / "config.yaml"
+
+
+def read_sessions_config(cfg_path: Path):
+    """从 config.yaml 抠出 sessions.auto_prune / retention_days。
+
+    零第三方依赖：只做行级正则，不解析整份 YAML。
+    返回 {"auto_prune": bool|None, "retention_days": int|str|None}；文件不存在返回 None。
+    """
+    if not cfg_path.exists():
+        return None
+    text = read_text(cfg_path)
+    m = re.search(r"^sessions:\s*$((?:\n[ \t].*|\n)*)", text, re.MULTILINE)
+    if not m:
+        return {}
+    block = m.group(1)
+    out = {"auto_prune": None, "retention_days": None}
+    m2 = re.search(r"^[ \t]+auto_prune:\s*(\S+)", block, re.MULTILINE)
+    if m2:
+        out["auto_prune"] = m2.group(1).strip().lower() in ("true", "yes", "1", "on")
+    m2 = re.search(r"^[ \t]+retention_days:\s*(\S+)", block, re.MULTILINE)
+    if m2:
+        raw = m2.group(1).strip()
+        try:
+            out["retention_days"] = int(raw)
+        except ValueError:
+            out["retention_days"] = raw
+    return out
+
+
+def estimate_prune_count(db_path: Path, retention_days: int):
+    """只读模拟：按 Hermes 的 cutoff 规则算这一档保留期会删掉多少已结束会话。
+
+    规则见 hermes_state_maintenance.py：cutoff = now - retention_days*86400，
+    候选 = ended_at IS NOT NULL 且「最后活动时间」早于 cutoff。
+    返回 None 表示无法计算（库不存在 / 打不开 / 参数不是整数）。
+    """
+    if not isinstance(retention_days, int) or not db_path.exists():
+        return None
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            cur = con.cursor()
+            cur.execute("PRAGMA busy_timeout=5000")
+            last_active = (
+                "MAX(COALESCE(s.last_activity_at,0), "
+                "COALESCE((SELECT MAX(timestamp) FROM messages m WHERE m.session_id=s.id),0), "
+                "COALESCE(s.started_at,0))"
+            )
+            cutoff = datetime.now().timestamp() - retention_days * 86400
+            cur.execute(
+                f"SELECT COUNT(*) FROM sessions s WHERE s.ended_at IS NOT NULL AND {last_active} < ?",
+                (cutoff,),
+            )
+            return cur.fetchone()[0]
+        finally:
+            con.close()
+    except Exception:
+        return None
 
 
 def md_files(root: Path, subdirs=None):
@@ -440,6 +514,31 @@ def cmd_lint(args):
                 pass
         if bad:
             errors.append(f"索引异常：抽查 {len(sample)} 个文件有 {bad} 个向量为空（嵌入没跑起来）")
+
+    # 8) auto_prune 安全（dream 证据源的生命线）
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
+    sess = read_sessions_config(cfg_path)
+    if sess is None:
+        warns.append(f"E_AUTO_PRUNE_ON: 未找到 Hermes 配置 {cfg_path}，无法校验 sessions 保留期")
+    else:
+        ap = sess.get("auto_prune")
+        rd = sess.get("retention_days")
+        probe = rd if isinstance(rd, int) else 90      # 缺省即 Hermes 默认 90 天
+        bad_switch = ap is not False                   # 缺失也按不安全处理
+        bad_window = not isinstance(rd, int) or rd < RETENTION_SAFE_MIN
+        if bad_switch or bad_window:
+            # state.db 优先取 config 同目录；用副本 config 测试时回退到真实 Hermes 目录
+            db = cfg_path.parent / "state.db"
+            if not db.exists():
+                db = default_config_path().parent / "state.db"
+            n = estimate_prune_count(db, probe)
+            detail = (f"auto_prune={ap!r}, retention_days={rd!r}"
+                      f"（要求 auto_prune=false 且 retention_days>={RETENTION_SAFE_MIN}）")
+            if n is not None:
+                detail += f"；当前这档保留期一旦生效会删掉 {n} 个已结束会话"
+            errors.append(f"E_AUTO_PRUNE_ON: sessions.{detail} — 配置 {cfg_path}")
+        else:
+            print(color(f"  auto_prune 安全：auto_prune=false, retention_days={rd}", C_DIM, c))
 
     # 报告
     print()
@@ -860,6 +959,7 @@ def build_parser():
     sp.add_argument("--fix", action="store_true", help="安全修复 frontmatter")
     sp.add_argument("--quiet", action="store_true", help="只在有错误时输出")
     sp.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    sp.add_argument("--config", help="Hermes config.yaml 路径（默认按平台探测，用于 auto_prune 检查）")
     sp.set_defaults(func=cmd_lint)
 
     sp = sub.add_parser("boot", help="生成会话启动上下文包")
