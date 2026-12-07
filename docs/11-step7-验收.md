@@ -10,13 +10,23 @@
 
 `tests/step7/rebuild.sh` 每次从零生成独立的迷你 vault + sqlite，生成物在 `.gitignore` 里：
 
-| # | 文件 | 声称 | 证据（独立 state.db） | 期望判定 |
+| # | 文件 | 声称 | 证据（独立 state.db） | 判定 |
 |---|---|---|---|---|
 | 1 | `test-contradicted.md` | `freellmapi` 端口 **8080** | tool：`listening on port 3001` | contradicted / high |
 | 2 | `test-copy.md` | `tallybook` 端口 **8080** | 唯一会话用 `read_file` 读过本文全文 | unverifiable / low(抄写) |
-| 3 | `test-stale.md` | `qmd` 版本 **v2.5.0** | user（晚于 note）：`qmd version v2.5.3 installed` | stale / low |
+| 3 | `test-loop.md` | `ledgerd` 端口 **7890** | 唯一「证据」是另一篇旧笔记的副本（8080） | unverifiable / low（笔记副本已排除） |
+| 4 | `test-stale.md` | `qmd` 版本 **v2.5.0** | user（晚于 note）：`qmd version v2.5.3` | stale / medium |
 
-三条覆盖了：值比对（contradicted）、新旧值判定（stale）、置信度降级路径（low(抄写)）。
+四条覆盖：值比对（contradicted）、新旧值判定（stale/medium）、置信度降级（low(抄写)）、
+循环证据防护（note_copy 排除）。
+
+### 循环证据：fixture 3 的价值
+
+修 `is_note_copy()` 之前，第 3 条会判成 **contradicted（8080 ≠ 7890）** —— 拿另一篇笔记的旧副本
+否定本篇。这正是「笔记 A 说 7890 / 笔记 B 展示旧版 8080 → 互相否定」的最小复现。
+
+修后判定链：唯一证据 `tool_name=read_file` → 排除 → `note_copy_hit=True` → note 写
+「（部分证据是笔记副本，已排除）」。不静默丢弃。
 
 `state.db` 结构与真库对齐 —— `tool_calls` 只出现在 `role='assistant'` 行，是 JSON 数组：
 

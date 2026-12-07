@@ -56,6 +56,22 @@ verified: 2026-11-01
 服务目录 `<PROJECT_DIR>/tallybook/`，日志写到 `tallybook.log`。
 MD
 
+# ── fixture 4：循环证据（唯一"证据"是另一篇笔记的旧的副本）
+cat > vault/agent-memory/facts/test-loop.md <<'MD'
+---
+tags:
+  - test
+date: 2026-11-01
+verified: 2026-11-01
+---
+
+# 测试：笔记副本当证据
+
+`ledgerd` 的端口是 7890。
+
+服务目录 `<PROJECT_DIR>/ledgerd/`，日志写到 `run.log`。
+MD
+
 # ── 证据库（结构与真 state.db 对齐：tool_calls 只出现在 role='assistant' 行）
 python - <<'PY'
 import sqlite3, os, json
@@ -72,6 +88,8 @@ CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT,
                       content TEXT, timestamp REAL, tool_calls TEXT, tool_name TEXT);
 CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content, tokenize='trigram');
 """)
+
+_L = chr(10)
 
 def ts(s):
     return datetime.strptime(s, "%Y-%m-%d %H:%M").timestamp()
@@ -104,8 +122,21 @@ calls = [{"id": "call_copy01", "type": "function",
                        "arguments": json.dumps({"path": "<PROJECT_DIR>/dream-output/step7-fixture/vault/agent-memory/facts/test-copy.md"})}}]
 add("fixture-copy", "assistant", "", "2026-11-20 20:00", tool_calls=json.dumps(calls), tool_name="read_file")
 add("fixture-copy", "tool",
-    "1|---\n2|tags:\n3|  - test\n4|date: 2026-11-01\n5|---\n6|\n7|# 测试：抄写型会话\n8|\n9|`freellmapi` 的端口是 8080。",
+    _L.join(["1|---", "2|tags:", "3|  - test", "4|date: 2026-11-01", "5|verified: 2026-11-01", "6|---",
+             "7|", "8|# 测试：抄写型会话", "9|",
+             "10|`tallybook` 的端口是 8080。"]),
     "2026-11-20 20:01", tool_name="read_file")
+
+# ── 会话 4：循环证据 —— read_file 展示的是另一篇笔记（旧值 8080），不是运行时输出
+cur.execute("INSERT INTO sessions VALUES(?,?,?,?)",
+            ("fixture-loop", "整理旧笔记", ts("2026-11-20 22:00"), "desktop"))
+calls2 = [{"id": "call_loop01", "type": "function",
+           "function": {"name": "read_file",
+                        "arguments": json.dumps({"path": "<PROJECT_DIR>/dream-output/old-notes/代理端口备份.md"})}}]
+add("fixture-loop", "assistant", "", "2026-11-20 22:00", tool_calls=json.dumps(calls2), tool_name="read_file")
+add("fixture-loop", "tool",
+    "1|# 代理端口备份" + _L + "2|" + _L + "3|`ledgerd` 的端口是 8080。" + _L + "4|" + _L + "5|旧笔记，2026-09 记录。",
+    "2026-11-20 22:01", tool_name="read_file")
 
 con.commit()
 cur.execute("SELECT COUNT(*) FROM messages")

@@ -264,7 +264,9 @@ def extract_entities(text: str, limit: int = 40) -> list:
         if re.fullmatch(r"[\W_]+", e):                     # 纯符号
             return
         # 纯小写英文短词（含前导点）= 泛词（disabled / .disabled / static / systemctl / loading）
-        if re.fullmatch(r"[.\-]?[a-z]{3,8}", e) and not is_exempt(e, kind):
+        # 但反引号里的（kind=code）是作者明确标注的专有名词，不算泛词
+        # （实测 `ledgerd` / `mihomo` / `ollama` 这类 3–8 字符服务名被一刀切误杀）
+        if re.fullmatch(r"[.\-]?[a-z]{3,8}", e) and kind != "code" and not is_exempt(e, kind):
             return
         seen.add(low)
         out.append((e, kind))
@@ -1711,6 +1713,23 @@ def subj_in(text: str, subj: str) -> bool:
                      text, re.IGNORECASE) is not None
 
 
+# tool 消息里的「笔记内容展示」不是运行时证据：会话里 read_file 出来的笔记副本会被当成事实，
+# 于是「笔记 A 说 7890 / 笔记 B 展示旧版 8080」变成拿笔记否定笔记（循环证据）。
+# read_file 的输出带 `12|` 行号前缀，这是最可靠的识别特征。
+_NOTE_COPY_LINE_RE = re.compile(r"(?m)^\s*\d+\|")
+_NOTE_COPY_TOOLS = {"read_file", "cat", "get_content", "mcp_obsidian_vault_read"}
+
+
+def is_note_copy(msg: dict) -> bool:
+    """该 tool 消息是否是「文件内容展示」而非真实命令输出。"""
+    if (msg.get("role") or "") != "tool":
+        return False
+    content = msg.get("content") or ""
+    if len(_NOTE_COPY_LINE_RE.findall(content)) >= 3:      # 至少 3 行带行号
+        return True
+    return (msg.get("tool_name") or "").lower() in _NOTE_COPY_TOOLS
+
+
 def entity_evidence_messages(cur, entity: str, sid: str, limit: int = 20, require_key=None):
     """取某会话里命中该实体的具体消息（tool/user），带 excerpt。
 
@@ -1724,7 +1743,7 @@ def entity_evidence_messages(cur, entity: str, sid: str, limit: int = 20, requir
     elif require_key == "版本":
         extra = " AND (m.content LIKE '%版本%' OR m.content LIKE '%version%')"
     cur.execute(
-        f"""SELECT m.id, m.role, m.timestamp, m.content FROM messages_fts_trigram f
+        f"""SELECT m.id, m.role, m.timestamp, m.content, m.tool_name FROM messages_fts_trigram f
            JOIN messages m ON m.id = f.rowid
            WHERE f.messages_fts_trigram MATCH ?
              AND m.session_id = ? AND m.role NOT IN ('assistant', 'session_meta'){extra}
@@ -1732,14 +1751,14 @@ def entity_evidence_messages(cur, entity: str, sid: str, limit: int = 20, requir
         (expr, sid, limit),
     )
     out = []
-    for mid, role, ts, content in cur.fetchall():
+    for mid, role, ts, content, tool_name in cur.fetchall():
         content = content or ""
         idx = content.find(entity)
         if idx < 0:
             idx = 0
         s = max(0, idx - 120)
         excerpt = content[s: idx + len(entity) + 160].replace("\n", " ").strip()
-        out.append({"message_id": mid, "role": role, "ts": ts,
+        out.append({"message_id": mid, "role": role, "ts": ts, "tool_name": tool_name,
                     "excerpt": excerpt, "content": content})
     return out
 
@@ -1825,6 +1844,7 @@ def cmd_dream(args):
                 except ValueError:
                     pass
             copy_hit = False      # 本 note 是否有实体「只剩抄写候选」（unverifiable 时据此标 low(抄写)）
+            note_copy_hit = False  # 是否排除了「笔记副本」证据（循环证据防护）
             ents = extract_entities(t["body"])
             claims = extract_claims(t["body"], t["path"].stem)
             ftype = classify_fact_type(t["body"])
@@ -1884,6 +1904,11 @@ def cmd_dream(args):
                         msgs = entity_evidence_messages(cur, e, c["sid"], limit=20,
                                                         require_key=claim["key"])
                         for msg in msgs:
+                            # 循环证据防护：tool 消息里 read_file 出来的笔记副本不是运行时事实，
+                            # 拿它判定等于「笔记 A 否定笔记 B」。直接排除，宁可少判不可假判。
+                            if is_note_copy(msg):
+                                note_copy_hit = True
+                                continue
                             # 键值对必须「主语 + 端口关键词 + 值」紧邻出现：
                             # subject 要落在 port/端口 前面 80 字符内。仅靠「同一段窗口」
                             # 会把 URL 里的仓库名和 GitHub 的 443 绑在一起（实测踩到）。
@@ -1914,9 +1939,14 @@ def cmd_dream(args):
                             newer = (msg["ts"] or 0) > (note_ts or 0)
                             if msg["role"] == "tool" or newer:
                                 verdict = "contradicted" if msg["role"] == "tool" else "stale"
-                                conf = "high" if (msg["role"] == "tool" and not copy_only) else "low"
+                                # 置信度三档：tool 运行时输出 = high；user 陈述且晚于笔记 = medium
+                                # （用户说「升到 v2.5.3 了」比笔记新，但不是运行时实测）；抄写候选一律降级
                                 if copy_only:
                                     conf = "low(抄写)"
+                                elif msg["role"] == "tool":
+                                    conf = "high"
+                                else:
+                                    conf = "medium"
                                 if best is None or (verdict == "contradicted" and best["verdict"] != "contradicted"):
                                     s0 = max(0, hit.start() - 150)
                                     best = {"verdict": verdict, "confidence": conf,
@@ -1954,7 +1984,8 @@ def cmd_dream(args):
                         "confidence": "low(抄写)" if copy_hit else "low",
                         "claim": None, "evidence": None,
                         "note": f"扫了 {checked} 个实体，无对立值证据"
-                                + ("（候选会话全是读过本文的抄写型）" if copy_hit else "")}
+                                + ("（候选会话全是读过本文的抄写型）" if copy_hit else "")
+                                + ("（部分证据是笔记副本，已排除）" if note_copy_hit and not copy_hit else "")}
                 counters["unverifiable"] += 1
             items.append(item)
 
