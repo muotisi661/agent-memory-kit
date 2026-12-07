@@ -253,8 +253,12 @@ def extract_entities(text: str, limit: int = 40) -> list:
         add(m, "path")
     for m in re.findall(r"(?<![:\w])(?:^|[\s（(`])(/[\w.\-]{2,}(?:/[\w.\-]+)+)", text):
         add(m, "path")
-    # 4) 版本号
+    # 4) 版本号（排除 IP 前缀：127.0.0.1 会被 `\bv?\d+\.\d+\.\d+\b` 切成 127.0.0）
+    _ips = re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text)
+    _ip_prefixes = {ip[:i] for ip in _ips for i in range(5, len(ip))}
     for m in re.findall(r"\bv?\d+\.\d+\.\d+\b", text):
+        if m in _ip_prefixes:
+            continue
         add(m, "version")
     # 5) hex / cron id
     for m in re.findall(r"\b[a-f0-9]{10,16}\b", text):
@@ -1497,22 +1501,42 @@ def classify_fact_type(body: str) -> str:
 
 
 # Phase 3：只抽「可机械比较」的声明（端口 / 版本），用于和证据做值比对
+# 分隔符必须容忍 Markdown 语法：`| 端口 | 9900 |`（表格）、`**版本**：v4.5.3`（粗体）。
+# 初版只写了 [\s:：=是为]，实测在真库漏抽 5/8 条声明 —— 这是假阴性，比误报更危险。
+_SEP = r"[\s|*:：=是为\-—~`'\"]{0,8}"
+# 同一句的切分符：中文标点 + 换行 + 字面反斜杠n / 反斜杠r（消息里的换行常是 JSON 转义的）
+SEG_SPLIT = re.compile("[。；;！!？?" + chr(10) + "]|" + chr(92) * 2 + "[nr]")
 CLAIM_PATTERNS = [
-    ("端口", re.compile(r"(?:端口|port)\s*(?:号)?\s*[:：=是为]?\s*(\d{2,5})", re.IGNORECASE)),
-    ("版本", re.compile(r"(?:版本|version)\s*[:：=是为]?\s*(v?\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("端口", re.compile(r"(?:端口|port)\s*(?:号)?" + _SEP + r"(\d{2,5})", re.IGNORECASE)),
+    ("版本", re.compile(r"(?:版本|version)" + _SEP + r"(v?\d+\.\d+\.\d+)", re.IGNORECASE)),
 ]
 
 
 def claim_subject(line: str):
-    """claim 的主语（服务名/文件名），用于排除「证据里是另一个服务的端口」这类张冠李戴。"""
+    """claim 的主语（服务名/文件名），用于排除「证据里是另一个服务的端口」这类张冠李戴。
+
+    版本号不能当主语：`0.0.0` 是 `0.0.0.0` 的前缀（实测被当成 subject，
+    结果拿同一个表格里的 API 端口 9090 去否定代理端口 7890）。
+    """
     for e, kind in extract_entities(line):
-        if kind in ("code", "cn-ctx", "url", "path", "version", "hexid"):
+        if kind in ("code", "cn-ctx", "url", "path", "hexid"):
             return e.split("/")[-1].strip("`") or None
     m = re.search(r"`([^`]{3,40})`", line)
     return m.group(1) if m else None
 
 
-def extract_claims(body: str):
+def default_subject(note_stem: str):
+    """文件级默认主语：表格行/粗体列表行本身没主语，用文件名兜底。
+
+    `qmd-embed问题` → qmd-embed；`smart-connections配置` → smart-connections。
+    兜底主语必须真的出现在证据的同一句里才算数，所以它只减少假阴性，不会放宽误报。
+    """
+    s = re.sub(r"(问题|配置|现状|规范|平台|环境|工具|路径|合集|记录|清单|说明)$", "", note_stem or "")
+    s = s.strip("-_ ·")
+    return s if len(s) >= 3 else None
+
+
+def extract_claims(body: str, note_stem: str = None):
     """返回 [{key, value, line, raw, subject}]。只收数值型声明。
 
     subject 是硬要求：没有主语的 claim（如「检查端口 3001 是否开放」）不参与判定 ——
@@ -1520,6 +1544,7 @@ def extract_claims(body: str):
     7890 vs 另一个 MCP 服务的 3000），正是「看似有据可查、实则张冠李戴」。
     """
     out = []
+    dsubj = default_subject(note_stem) if note_stem else None
     for i, line in enumerate(body.split("\n"), 1):
         for key, pat in CLAIM_PATTERNS:
             ms = list(pat.finditer(line))
@@ -1532,6 +1557,11 @@ def extract_claims(body: str):
             # 主语就是值本身（如「- 版本 v0.3.1」抽到 v0.3.1）→ 没有主语可用
             if subj and subj.strip() == m.group(1):
                 subj = None
+            # 表格行 / 粗体列表行没有主语 → 用文件级默认主语兜底。
+            # 表格行例外：`| API 端口 | 9090 |` 的主语是列名而不是文件名，
+            # 用文件名兜底会把同表里的「代理端口 7890」当成对立值（实测误报）。
+            if not subj and not line.lstrip().startswith("|"):
+                subj = dsubj
             out.append({"key": key, "value": m.group(1), "line": i,
                         "raw": line.strip()[:160], "subject": subj})
     return out
@@ -1664,7 +1694,7 @@ def cmd_dream(args):
                 except ValueError:
                     pass
             ents = extract_entities(t["body"])
-            claims = extract_claims(t["body"])
+            claims = extract_claims(t["body"], t["path"].stem)
             ftype = classify_fact_type(t["body"])
 
             # 实体数 <3 → unverifiable + low（D3/验收规则）
@@ -1732,7 +1762,12 @@ def cmd_dream(args):
                                     continue
                                 prefix = msg["content"][max(0, vm.start() - 80): vm.start()]
                                 # 只看同一句内的主语：跨句会绑错（实测「mihomo 透明代理…。1. 探测…端口 22」）
-                                seg = re.split(r"[。；;！!？?\n]", prefix)[-1]
+                                # 消息里的换行常是字面 \n（JSON 转义），必须一起切
+                                seg = SEG_SPLIT.split(prefix)[-1]
+                                # URL / 路径里的名字不算主语：证据里常见
+                                # "Cloning into 'freellmapi'... https://github.com/.../freellmapi.git port 443"，
+                                # 仓库名不是服务端口的主人（实测第 6 个误报模式）
+                                seg = re.sub(r"https?://\S+|[A-Za-z]:[\\/]\S+", " ", seg)
                                 if not subj_in(seg, subj):
                                     continue
                                 hit = vm
