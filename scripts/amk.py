@@ -154,6 +154,185 @@ def estimate_prune_count(db_path: Path, retention_days: int):
         return None
 
 
+# ---------------------------------------------------------------- dream: 实体抽取
+
+# 工具名：出现在反引号里但没有任何检索价值（实测 terminal 命中 3087 条、execute_code 2989 条）
+TOOL_BLACKLIST = {
+    "terminal", "execute_code", "memory", "grep", "patch", "read_file", "write_file",
+    "search_files", "session_search", "cronjob", "cronjob_manage", "skill_view",
+    "skill_manage", "browser_exec", "web_search", "web_extract", "vision_analyze",
+    "text_to_speech", "delegate_task", "clarify", "todo_list", "process_manage",
+    "tool_search", "tool_describe", "tool_call", "manage_connections", "computer_use",
+    "mcp_obsidian", "glob", "ls", "cat", "echo", "rg",
+}
+# frontmatter 字段名（实测 verified 命中 319 条）
+FIELD_BLACKLIST = {
+    "tags", "date", "verified", "source_session", "source_link", "source",
+    "model", "status", "last_status", "last_error", "failure_streak",
+    "migrated", "description", "title", "limit", "kind", "created",
+}
+# 类型豁免：精确标识符即使跨 >N 个会话也保留（IP / 绝对路径 / hex id / 版本号）
+EXEMPT_KINDS = {"ip", "path", "hexid", "version", "url"}
+EXEMPT_PATTERNS = [
+    re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$"),          # IP
+    re.compile(r"^[A-Za-z]:[\\/].+"),                   # Windows 绝对路径
+    re.compile(r"^/[\w.\-/]{4,}$"),                     # POSIX 绝对路径
+    re.compile(r"^[a-f0-9]{10,16}$", re.I),             # hex / cron id
+    re.compile(r"^v?\d+\.\d+\.\d+$"),                   # 版本号
+    re.compile(r"^https?://.+"),                        # URL
+]
+ENTITY_N_THRESHOLD = 30        # 命中会话数超过它就丢弃（豁免类型除外）
+
+# 出现频率极高、跨主题无区分度的地址/词（即使属于豁免类型也丢）
+BAN_ENTITIES = {
+    "127.0.0.1", "0.0.0.0", "localhost", "::1",
+    "255.255.255.0", "192.168.1.1",
+    # 状态码 / 字段值 / 模型名：出现频率高且不指向任何配置事实
+    "ret=-2", "message_id", "deepseek-flash", "deepseek-v4-flash", "spark-x2.6",
+    "mimo-v2.5-pro", "qwen2.5:7b", "auto", "none",
+}
+
+# 中文双字词后跟的标识符（D1：<3 字符的中文词不直接作实体，改为向后取标识符）
+CN_CONTEXT_RE = re.compile(r"(?:端口|路径|版本|命令|服务|地址)\s*[:：]?\s*([A-Za-z0-9._\-/:\\]{3,60})")
+PORT_CTX_RE = re.compile(r"port|端口|listen|:\s*\d", re.IGNORECASE)
+
+
+def is_exempt(entity: str, kind: str) -> bool:
+    """是否豁免区分度阈值（精确标识符）。"""
+    if kind in EXEMPT_KINDS:
+        return True
+    return any(p.match(entity) for p in EXEMPT_PATTERNS)
+
+
+def extract_entities(text: str, limit: int = 40) -> list:
+    """从笔记正文抽取可检索实体，返回 [(entity, kind)]（已去重 + 硬过滤）。
+
+    设计依据（2026-12-08 实测，见 facts 审计报告）：
+    - FTS5 trigram 的 MATCH '"<s>"' 把引号内**一切**当字面短语：`*` `(` `)` `^` `:` `\\`
+      都**不需要**转义。反过来「把特殊字符替换成空格」是有害的 —— `qqbot:<CHAT_ID>`
+      会从 61 条命中变成 0 条，`foo*` 会从 2 条变成 327 条（退化成泛词）。
+    - 唯一无法安全表达的是实体自身含双引号：FTS5 会在那里断开短语产生误匹配
+      （实测 '"say "hello""' 命中的是 JSON 里的无关片段）→ 直接丢弃。
+    """
+    out: list = []
+    seen: set = set()
+
+    def add(e: str, kind: str) -> None:
+        e = e.strip().strip("`'\"“”「」，。；;、）)】]").rstrip(":：")
+        if not e or len(e) < 3:
+            return
+        # 含引号（FTS5 短语无法表达）/ 省略号（原文不连续）/ 占位符（尖括号、方括号、YYYY-MM）→ 丢弃
+        if any(c in e for c in '<>|"[]') or "..." in e or "…" in e:
+            return
+        if "YYYY" in e or "XX" in e or "xxx" in e.lower():
+            return
+        low = e.lower()
+        if low in seen or low in TOOL_BLACKLIST or low in FIELD_BLACKLIST or low in BAN_ENTITIES:
+            return
+        if low.startswith(("browser_", "web_", "mcp__", "mcp_obsidian_")):
+            return
+        if re.fullmatch(r"[\W_]+", e):                     # 纯符号
+            return
+        # 纯小写英文短词（含前导点）= 泛词（disabled / .disabled / static / systemctl / loading）
+        if re.fullmatch(r"[.\-]?[a-z]{3,8}", e) and not is_exempt(e, kind):
+            return
+        seen.add(low)
+        out.append((e, kind))
+
+    # 1) IP
+    for m in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text):
+        add(m, "ip")
+    # 2) URL（必须先于路径，否则 https://x 会被盘符规则切成 p://x）
+    for m in re.findall(r"https?://[^\s'\"`)\]>，。；]+", text):
+        add(m, "url")
+    # 3) 绝对路径：盘符后**单个**分隔符（排除 p:// 这类 URL 残片），POSIX 路径要求前面不是冒号
+    for m in re.findall(r"[A-Za-z]:[\\/](?![\\/])[^\s'\"`|<>*?]{3,90}", text):
+        add(m, "path")
+    for m in re.findall(r"(?<![:\w])(?:^|[\s（(`])(/[\w.\-]{2,}(?:/[\w.\-]+)+)", text):
+        add(m, "path")
+    # 4) 版本号
+    for m in re.findall(r"\bv?\d+\.\d+\.\d+\b", text):
+        add(m, "version")
+    # 5) hex / cron id
+    for m in re.findall(r"\b[a-f0-9]{10,16}\b", text):
+        add(m, "hexid")
+    # 6) 中文双字词后跟的标识符
+    for m in CN_CONTEXT_RE.findall(text):
+        add(m, "cn-ctx")
+    # 7) 端口（4–5 位数字 + 上下文含 port/端口/listen/:）
+    for m in re.finditer(r"\b(\d{4,5})\b", text):
+        ctx = text[max(0, m.start() - 60): m.end() + 40]
+        if PORT_CTX_RE.search(ctx):
+            add(m.group(1), "port")
+    # 8) 行内代码（优先级最低，最后收）
+    for m in re.findall(r"`([^`\n]{3,80})`", text):
+        parts = m.strip().split()
+        add(parts[0] if parts else m.strip(), "code")
+
+    return out[:limit]
+
+
+def open_state_db(db_path: Path):
+    """只读打开 state.db（WAL 下可与 Hermes 并发读写）。"""
+    import sqlite3
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.execute("PRAGMA busy_timeout=5000")
+    return con
+
+
+def fts_entity_hits(cur, entity: str, top: int = 3, before_ts=None, exclude_sources=("cron", "subagent")):
+    """查一个实体的命中：返回 (总条数, 会话数, [(session_id, 命中条数), ...])。
+
+    角色过滤：NOT IN ('assistant', 'session_meta') —— assistant 占命中的 52~55%，
+    是模型自己的推测，不能当证据；user + tool 才是（tool 是命令实测输出）。
+
+    before_ts：只要早于这个时间戳的会话。dream 用它排除"当前正在讨论"的会话 ——
+    否则刚写的问卷/审计报告会把自己贴过的路径变成 top1 证据（实测踩到过）。
+    """
+    expr = '"' + entity + '"'
+    conds = ["m.role NOT IN ('assistant', 'session_meta')"]
+    p1 = [expr]
+    if before_ts is not None:
+        conds.append("s.started_at < ?")
+        p1.append(before_ts)
+    if exclude_sources:
+        conds.append("s.source NOT IN (" + ",".join("?" * len(exclude_sources)) + ")")
+        p1.extend(exclude_sources)
+    where = " AND ".join(conds)
+    cur.execute(
+        f"""SELECT COUNT(*), COUNT(DISTINCT m.session_id) FROM messages_fts_trigram f
+           JOIN messages m ON m.id = f.rowid
+           JOIN sessions s ON s.id = m.session_id
+           WHERE f.messages_fts_trigram MATCH ? AND {where}""",
+        p1,
+    )
+    total, nsess = cur.fetchone()
+    cur.execute(
+        f"""SELECT m.session_id, COUNT(*) AS n, MIN(s.started_at) AS t0
+           FROM messages_fts_trigram f
+           JOIN messages m ON m.id = f.rowid
+           JOIN sessions s ON s.id = m.session_id
+           WHERE f.messages_fts_trigram MATCH ? AND {where}
+           GROUP BY m.session_id ORDER BY n DESC LIMIT ?""",
+        p1 + [top],
+    )
+    rows = cur.fetchall()
+
+    # 最早出现该实体的会话：对"配置类 fact"来说，首次配置那次往往才是来源，
+    # 而按命中数排序会偏向"搬运/整理类"会话（实测 cron id 的 top1 全是知识库整理会话）。
+    cur.execute(
+        f"""SELECT m.session_id, MIN(s.started_at) AS t0, COUNT(*) AS n
+           FROM messages_fts_trigram f
+           JOIN messages m ON m.id = f.rowid
+           JOIN sessions s ON s.id = m.session_id
+           WHERE f.messages_fts_trigram MATCH ? AND {where}
+           GROUP BY m.session_id ORDER BY t0 ASC LIMIT 1""",
+        p1,
+    )
+    earliest = cur.fetchone()
+    return total, nsess, rows, earliest
+
+
 def md_files(root: Path, subdirs=None):
     """列出 root 下（可限定子目录）的所有 .md，跳过隐藏目录。"""
     bases = [root / d for d in subdirs] if subdirs else [root]
@@ -937,6 +1116,150 @@ def cmd_archive(args):
     return 0
 
 
+# ---------------------------------------------------------------- dream: 实体审计
+
+def cmd_audit_entities(args):
+    """逐篇抽实体 → 查 state.db 的 top 会话 → 输出人工审核用的 markdown 报告。"""
+    vault = Path(args.vault).expanduser().resolve()
+    db_path = Path(args.state_db).expanduser() if args.state_db else default_config_path().parent / "state.db"
+    if not db_path.exists():
+        print(f"state.db 不存在：{db_path}")
+        return 2
+    c = use_color()
+    today = date.today()
+    n_th = args.n_threshold
+
+    targets = []
+    for sub in ("facts", "procedures"):
+        d = vault / sub
+        if not d.exists():
+            continue
+        for p in sorted(d.glob("*.md")):
+            fm, body = split_frontmatter(read_text(p))
+            verified, age = None, None
+            if fm:
+                m = re.search(r"^verified\s*:\s*(\d{4}-\d{2}-\d{2})", fm, re.MULTILINE)
+                if m:
+                    verified = m.group(1)
+                    try:
+                        age = (today - datetime.strptime(verified, "%Y-%m-%d").date()).days
+                    except ValueError:
+                        age = None
+            targets.append({"path": p, "verified": verified, "age": age, "body": body})
+    if args.only_expired:
+        targets = [t for t in targets if t["age"] is None or t["age"] > args.max_age_days]
+
+    if not targets:
+        print(f"没有需要审计的条目（verified 超过 {args.max_age_days} 天的为 0）")
+        return 0
+
+    con = open_state_db(db_path)
+    cur = con.cursor()
+    # 排除"最近 N 小时仍在进行/刚发生"的会话：它们是当前讨论，不是历史证据来源。
+    # 实测踩到：今天写问卷时贴过的路径，会把自己变成某条 fact 的 top1「来源」。
+    before_ts = None
+    if args.exclude_recent_hours > 0:
+        before_ts = datetime.now().timestamp() - args.exclude_recent_hours * 3600
+    # cron / subagent 会话是自动运行，不是"人做出决定"的地方，不能当 fact 的来源证据。
+    # 实测：不加这条，cron id 的命中数会被它自己的运行会话灌到 181 个会话，top1 全是 cron 自身。
+    excl_src = tuple(s.strip() for s in args.exclude_sources.split(",") if s.strip())
+
+    out = [
+        f"# 实体审计 — {today.isoformat()}",
+        "",
+        f"- vault: `{vault}`",
+        f"- state.db: `{db_path}`",
+        f"- 区分度阈值: **N={n_th}**（命中会话数 > N 丢弃；IP / 绝对路径 / hex id / 版本号 / URL 豁免）",
+        f"- 过期门槛: `verified` 距今 > {args.max_age_days} 天（`--all` 可关掉）",
+        f"- 排除最近会话: {args.exclude_recent_hours} 小时内的会话不计入证据",
+        f"- 每篇上限: {args.max_entities} 个实体（按命中会话数升序 = 区分度优先）",
+        f"- 扫描: **{len(targets)} 篇**",
+        "",
+        "角色过滤：`role NOT IN ('assistant','session_meta')` —— assistant 是模型推测，不作证据。",
+        "",
+    ]
+
+    tot_ent = tot_dropped = 0
+    for t in targets:
+        rel = t["path"].relative_to(vault).as_posix()
+        ents = extract_entities(t["body"])
+        kept, dropped = [], []
+        for e, kind in ents:
+            try:
+                total, nsess, rows, earliest = fts_entity_hits(
+                    cur, e, top=3, before_ts=before_ts, exclude_sources=excl_src)
+            except Exception as ex:
+                dropped.append((e, kind, f"查询失败 {type(ex).__name__}"))
+                continue
+            if nsess > n_th and not is_exempt(e, kind):
+                dropped.append((e, kind, f"N 超限 {nsess} 会话"))
+                continue
+            top1 = rows[0] if rows else (None, 0, None)
+            title, when = "", ""
+            if top1[0]:
+                cur.execute("SELECT title, started_at FROM sessions WHERE id=?", (top1[0],))
+                r = cur.fetchone()
+                if r:
+                    title = (r[0] or "")[:30]
+                    when = datetime.fromtimestamp(r[1]).strftime("%Y-%m-%d") if r[1] else ""
+            # 最早会话（配置类 fact 的真实来源候选）
+            e_sid, e_when, e_hits, e_title = None, "", 0, ""
+            if earliest and earliest[0]:
+                e_sid = earliest[0]
+                e_when = datetime.fromtimestamp(earliest[1]).strftime("%Y-%m-%d") if earliest[1] else ""
+                e_hits = earliest[2]
+                cur.execute("SELECT title FROM sessions WHERE id=?", (e_sid,))
+                rr = cur.fetchone()
+                e_title = ((rr[0] or "")[:22]) if rr else ""
+            kept.append({"entity": e, "kind": kind, "total": total, "nsess": nsess,
+                         "sid": top1[0], "hits": top1[1], "title": title, "when": when,
+                         "e_sid": e_sid, "e_when": e_when, "e_hits": e_hits, "e_title": e_title,
+                         "exempt": is_exempt(e, kind)})
+        tot_ent += len(ents)
+        tot_dropped += len(dropped)
+
+        # 区分度优先：命中会话数越少 → 越精确。豁免类型不按 N 丢，但一篇里也不能无限多
+        kept.sort(key=lambda k: (k["nsess"], -k["hits"]))
+        if len(kept) > args.max_entities:
+            dropped.extend((k["entity"], k["kind"], f"超出每篇上限 {args.max_entities}") for k in kept[args.max_entities:])
+            kept = kept[:args.max_entities]
+
+        vnote = f"`verified: {t['verified']}`（{t['age']} 天前）" if t["verified"] else "**缺 verified**"
+        out.append(f"## {rel}")
+        out.append("")
+        out.append(f"{vnote} · 抽取 **{len(ents)}** 个实体 · 保留 {len(kept)} · 丢弃 {len(dropped)}")
+        out.append("")
+        if kept:
+            out.append("| 实体 | 类型 | 命中 | 会话 | top1（命中最多） | 最早会话 | 豁免N |")
+            out.append("|---|---|---|---|---|---|---|")
+            for k in kept[:25]:
+                t1 = f"{k['when']} {k['title']}" if k["title"] else "—"
+                e1 = f"{k['e_when']} {k['e_title']}({k['e_hits']}条)" if k["e_title"] else "—"
+                out.append(f"| `{k['entity']}` | {k['kind']} | {k['total']} | {k['nsess']} | "
+                           f"{t1} | {e1} | {'✅' if k['exempt'] else ''} |")
+            if len(kept) > 25:
+                out.append(f"| … | | | | | | 还有 {len(kept)-25} 个 |")
+        else:
+            out.append("_（没有实体通过过滤）_")
+        if dropped:
+            out.append("")
+            out.append("丢弃：" + "、".join(f"`{e}`({why})" for e, _, why in dropped[:12])
+                       + (f" 等 {len(dropped)} 个" if len(dropped) > 12 else ""))
+        out.append("")
+
+    out.insert(7, f"- 实体总数: **{tot_ent}**，被过滤丢弃 **{tot_dropped}**\n")
+    con.close()
+
+    text = "\n".join(out)
+    if args.output:
+        p = Path(args.output).expanduser()
+        write_text(p, text + "\n")
+        print(color(f"✔ 已写入 {p}（{len(text)} 字符，{len(targets)} 篇）", C_GRN, c))
+    else:
+        print(text)
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def build_parser():
@@ -987,6 +1310,22 @@ def build_parser():
     sp.add_argument("--file", required=True)
     sp.add_argument("--to", help="目标子目录，默认当年当月")
     sp.set_defaults(func=cmd_archive)
+
+    sp = sub.add_parser("audit-entities", help="实体抽取审计：每篇的实体 → state.db 的 top 会话")
+    add_vault(sp)
+    sp.add_argument("--output", help="写入 markdown 文件（默认打印到 stdout）")
+    sp.add_argument("--state-db", help="state.db 路径（默认与 Hermes config.yaml 同目录）")
+    sp.add_argument("--max-age-days", type=int, default=30, help="verified 超过这么多天算过期")
+    sp.add_argument("--all", dest="only_expired", action="store_false", help="不按 verified 过滤，扫全部")
+    sp.add_argument("--n-threshold", type=int, default=ENTITY_N_THRESHOLD,
+                    help=f"命中会话数超过它丢弃（默认 {ENTITY_N_THRESHOLD}）")
+    sp.add_argument("--max-entities", type=int, default=25,
+                    help="每篇最多保留多少个实体（按区分度排序后截断，默认 25）")
+    sp.add_argument("--exclude-recent-hours", type=int, default=24,
+                    help="排除最近这么多小时内的会话（默认 24；0 = 不排除）")
+    sp.add_argument("--exclude-sources", default="cron,subagent",
+                    help="排除这些 source 的会话（默认 cron,subagent —— 自动运行的不算证据来源）")
+    sp.set_defaults(func=cmd_audit_entities)
 
     return p
 
