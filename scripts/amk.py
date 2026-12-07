@@ -333,6 +333,56 @@ def fts_entity_hits(cur, entity: str, top: int = 3, before_ts=None, exclude_sour
     return total, nsess, rows, earliest
 
 
+def session_msg_count(cur, sid: str, cache: dict) -> int:
+    """会话总消息数（密度归一化的分母），同一会话只查一次。"""
+    if sid not in cache:
+        cur.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (sid,))
+        cache[sid] = cur.fetchone()[0] or 1
+    return cache[sid]
+
+
+def is_copying_session(cur, sid: str, note_name: str, note_ts, cache: dict) -> bool:
+    """该会话是否「读过这篇 note 全文」—— 读过就排除，因为它的命中密度反映的是抄写完整度。
+
+    判定：assistant 消息的 tool_calls 里有 read_file / search_files，且 arguments 里出现
+    note 文件名。规则只在 note 已存在之后才成立（会话早于 note 的 date 不算抄写）。
+    """
+    key = (sid, note_name)
+    if key in cache:
+        return cache[key]
+    cache[key] = False
+    if note_ts is not None:
+        cur.execute("SELECT started_at FROM sessions WHERE id=?", (sid,))
+        r = cur.fetchone()
+        if r and r[0] and r[0] < note_ts:
+            return False                      # note 那时还没写出来
+    cur.execute(
+        """SELECT tool_calls FROM messages
+           WHERE session_id=? AND role='assistant' AND tool_calls IS NOT NULL
+             AND (tool_calls LIKE '%read_file%' OR tool_calls LIKE '%search_files%'
+                  OR tool_calls LIKE '%grep%' OR tool_calls LIKE '%mcp_obsidian_vault_read%'
+                  OR tool_calls LIKE '%delegate_task%' OR tool_calls LIKE '%execute_code%')""",
+        (sid,),
+    )
+    read_tools = {"read_file", "search_files", "grep", "mcp_obsidian_vault_read",
+                  "mcp_obsidian_vault_list", "delegate_task", "execute_code"}
+    for (raw,) in cur.fetchall():
+        try:
+            calls = json.loads(raw)
+        except Exception:
+            continue
+        for call in calls if isinstance(calls, list) else [calls]:
+            fn = (call or {}).get("function") or {}
+            if (fn.get("name") or "").lower() not in read_tools:
+                continue
+            # 用整段 arguments：delegate_task 把要读的文件列在 context 里，read_file 在 path 里
+            args_text = fn.get("arguments") or ""
+            if note_name and note_name in args_text:
+                cache[key] = True
+                return True
+    return False
+
+
 def md_files(root: Path, subdirs=None):
     """列出 root 下（可限定子目录）的所有 .md，跳过隐藏目录。"""
     bases = [root / d for d in subdirs] if subdirs else [root]
@@ -1136,8 +1186,11 @@ def cmd_audit_entities(args):
             continue
         for p in sorted(d.glob("*.md")):
             fm, body = split_frontmatter(read_text(p))
-            verified, age = None, None
+            verified, age, note_date = None, None, None
             if fm:
+                m = re.search(r"^date\s*:\s*(\d{4}-\d{2}-\d{2})", fm, re.MULTILINE)
+                if m:
+                    note_date = m.group(1)
                 m = re.search(r"^verified\s*:\s*(\d{4}-\d{2}-\d{2})", fm, re.MULTILINE)
                 if m:
                     verified = m.group(1)
@@ -1145,7 +1198,11 @@ def cmd_audit_entities(args):
                         age = (today - datetime.strptime(verified, "%Y-%m-%d").date()).days
                     except ValueError:
                         age = None
-            targets.append({"path": p, "verified": verified, "age": age, "body": body})
+            if not note_date:
+                m = re.match(r"(\d{4}-\d{2}-\d{2})", p.name)
+                note_date = m.group(1) if m else verified
+            targets.append({"path": p, "verified": verified, "age": age,
+                            "date": note_date, "body": body})
     if args.only_expired:
         targets = [t for t in targets if t["age"] is None or t["age"] > args.max_age_days]
 
@@ -1179,41 +1236,84 @@ def cmd_audit_entities(args):
         "",
     ]
 
-    tot_ent = tot_dropped = 0
+    tot_ent = tot_dropped = tot_copy = 0
+    cnt_cache, copy_cache = {}, {}
+    diffs = []          # 密度排序 vs 绝对命中排序的 top1 差异
+
     for t in targets:
         rel = t["path"].relative_to(vault).as_posix()
+        note_name = t["path"].name
+        note_ts = None
+        if t.get("date"):
+            try:
+                note_ts = datetime.strptime(t["date"], "%Y-%m-%d").timestamp()
+            except ValueError:
+                note_ts = None
         ents = extract_entities(t["body"])
         kept, dropped = [], []
         for e, kind in ents:
             try:
-                total, nsess, rows, earliest = fts_entity_hits(
-                    cur, e, top=3, before_ts=before_ts, exclude_sources=excl_src)
+                total, nsess, rows, _ = fts_entity_hits(
+                    cur, e, top=6, before_ts=before_ts, exclude_sources=excl_src)
             except Exception as ex:
                 dropped.append((e, kind, f"查询失败 {type(ex).__name__}"))
                 continue
             if nsess > n_th and not is_exempt(e, kind):
                 dropped.append((e, kind, f"N 超限 {nsess} 会话"))
                 continue
-            top1 = rows[0] if rows else (None, 0, None)
-            title, when = "", ""
-            if top1[0]:
-                cur.execute("SELECT title, started_at FROM sessions WHERE id=?", (top1[0],))
+
+            # ── 规则 1：抄写型会话直接排除（读过这篇 note 全文的会话，命中密度=抄写完整度）
+            cands, n_copy = [], 0
+            for sid, hits, t0 in rows:
+                if is_copying_session(cur, sid, note_name, note_ts, copy_cache):
+                    n_copy += 1
+                    continue
+                mc = session_msg_count(cur, sid, cnt_cache)
+                cands.append({"sid": sid, "hits": hits, "t0": t0,
+                              "mcount": mc, "density": hits / mc})
+            if n_copy:
+                tot_copy += n_copy
+            copy_only = False
+            if not cands:
+                # 所有候选都读过这篇 note 全文：用它们兜底（信息不丢），但一律降级 low。
+                # 实测案例：Volumio 的 12-01 会话既读过笔记、又是那些路径的真实执行来源。
+                for sid, hits, t0 in rows:
+                    mc = session_msg_count(cur, sid, cnt_cache)
+                    cands.append({"sid": sid, "hits": hits, "t0": t0, "mcount": mc,
+                                  "density": hits / mc})
+                copy_only = True
+            if not cands:
+                dropped.append((e, kind, "无候选会话（命中全被过滤）"))
+                continue
+
+            # ── 规则 2：密度归一化排序（命中条数 / 会话总消息数）
+            by_hits = sorted(cands, key=lambda x: -x["hits"])
+            cands.sort(key=lambda x: -x["density"])
+            top1 = cands[0]
+            if by_hits[0]["sid"] != top1["sid"]:
+                diffs.append((rel, e, by_hits[0], top1))
+
+            # ── 规则 3：双锚点确认（最早会话命中 ≥3 才算有效锚点）
+            anchored = [c for c in cands if c["hits"] >= 3]
+            anchor = min(anchored, key=lambda x: x["t0"]) if anchored else None
+            conf = "high" if (anchor and anchor["sid"] == top1["sid"] and not copy_only) else "low"
+            if copy_only:
+                conf = "low(抄写)"
+
+            def _title(sid):
+                cur.execute("SELECT title, started_at FROM sessions WHERE id=?", (sid,))
                 r = cur.fetchone()
-                if r:
-                    title = (r[0] or "")[:30]
-                    when = datetime.fromtimestamp(r[1]).strftime("%Y-%m-%d") if r[1] else ""
-            # 最早会话（配置类 fact 的真实来源候选）
-            e_sid, e_when, e_hits, e_title = None, "", 0, ""
-            if earliest and earliest[0]:
-                e_sid = earliest[0]
-                e_when = datetime.fromtimestamp(earliest[1]).strftime("%Y-%m-%d") if earliest[1] else ""
-                e_hits = earliest[2]
-                cur.execute("SELECT title FROM sessions WHERE id=?", (e_sid,))
-                rr = cur.fetchone()
-                e_title = ((rr[0] or "")[:22]) if rr else ""
+                if not r:
+                    return "", ""
+                return (r[0] or "")[:26], (datetime.fromtimestamp(r[1]).strftime("%Y-%m-%d") if r[1] else "")
+
+            title, when = _title(top1["sid"])
+            a_title, a_when = _title(anchor["sid"]) if anchor else ("", "")
             kept.append({"entity": e, "kind": kind, "total": total, "nsess": nsess,
-                         "sid": top1[0], "hits": top1[1], "title": title, "when": when,
-                         "e_sid": e_sid, "e_when": e_when, "e_hits": e_hits, "e_title": e_title,
+                         "sid": top1["sid"], "hits": top1["hits"], "title": title, "when": when,
+                         "density": top1["density"], "mcount": top1["mcount"],
+                         "a_sid": anchor["sid"] if anchor else None, "a_hits": anchor["hits"] if anchor else 0,
+                         "a_title": a_title, "a_when": a_when, "conf": conf,
                          "exempt": is_exempt(e, kind)})
         tot_ent += len(ents)
         tot_dropped += len(dropped)
@@ -1230,15 +1330,16 @@ def cmd_audit_entities(args):
         out.append(f"{vnote} · 抽取 **{len(ents)}** 个实体 · 保留 {len(kept)} · 丢弃 {len(dropped)}")
         out.append("")
         if kept:
-            out.append("| 实体 | 类型 | 命中 | 会话 | top1（命中最多） | 最早会话 | 豁免N |")
-            out.append("|---|---|---|---|---|---|---|")
+            out.append("| 实体 | 类型 | 命中 | 会话 | 密度 | top1（密度最高） | 锚点（最早≥3条） | 置信 | 豁免N |")
+            out.append("|---|---|---|---|---|---|---|---|---|")
             for k in kept[:25]:
                 t1 = f"{k['when']} {k['title']}" if k["title"] else "—"
-                e1 = f"{k['e_when']} {k['e_title']}({k['e_hits']}条)" if k["e_title"] else "—"
+                a1 = f"{k['a_when']} {k['a_title']}({k['a_hits']}条)" if k["a_title"] else "无有效锚点"
                 out.append(f"| `{k['entity']}` | {k['kind']} | {k['total']} | {k['nsess']} | "
-                           f"{t1} | {e1} | {'✅' if k['exempt'] else ''} |")
+                           f"{k['density']*100:.1f}% | {t1} | {a1} | {k['conf']} | "
+                           f"{'✅' if k['exempt'] else ''} |")
             if len(kept) > 25:
-                out.append(f"| … | | | | | | 还有 {len(kept)-25} 个 |")
+                out.append(f"| … | | | | | | | 还有 {len(kept)-25} 个 | |")
         else:
             out.append("_（没有实体通过过滤）_")
         if dropped:
@@ -1248,6 +1349,22 @@ def cmd_audit_entities(args):
         out.append("")
 
     out.insert(7, f"- 实体总数: **{tot_ent}**，被过滤丢弃 **{tot_dropped}**\n")
+    out.append("---")
+    out.append("")
+    out.append("## 排序对比：密度归一化 vs 绝对命中数")
+    out.append("")
+    out.append(f"抄写型候选（读过该 note 全文的会话）累计排除 **{tot_copy}** 次。")
+    out.append("")
+    if diffs:
+        out.append("| 篇 | 实体 | 绝对命中 top1 | 密度 top1 | 变化原因 |")
+        out.append("|---|---|---|---|---|")
+        for rel, e, b, d in diffs[:40]:
+            why = f"命中 {b['hits']}条/{b['mcount']}消息({b['hits']/b['mcount']*100:.1f}%) → {d['hits']}条/{d['mcount']}消息({d['density']*100:.1f}%)"
+            out.append(f"| {rel.split('/')[-1]} | `{e}` | {b['sid'][:20]} | {d['sid'][:20]} | {why} |")
+        if len(diffs) > 40:
+            out.append(f"| … | | | | 还有 {len(diffs)-40} 处 |")
+    else:
+        out.append("_（没有差异：两种排序的 top1 完全一致）_")
     con.close()
 
     text = "\n".join(out)
