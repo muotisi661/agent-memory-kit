@@ -1525,6 +1525,34 @@ def claim_subject(line: str):
     return m.group(1) if m else None
 
 
+def table_subject(line: str, key: str):
+    """表格行/带修饰的声明：主语取「端口」前的修饰词（API 端口 → API、代理端口 → 代理）。
+
+    表格里同一个 key 会出现多次（代理端口 7890 / API 端口 9090），
+    用文件名兜底会让它们互相否定（实测误报），修饰词才是真正的主语。
+    """
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    key_re = r"(?:端口|port|版本|version)"
+    # 1) key 前面的修饰词
+    for cell in cells:
+        m = re.search(r"([A-Za-z0-9_\-\u4e00-\u9fa5]{1,20})\s*" + key_re, cell, re.IGNORECASE)
+        if m:
+            w = m.group(1).strip("*` -_")
+            if w and w.lower() not in ("的", "个", "该", "此", "本", "号"):
+                return w
+    # 2) 同行其他单元格里的标识符（`| 端口 | 7890 LISTENING（FlClashCore） |`）
+    for cell in cells:
+        if re.search(key_re, cell, re.IGNORECASE):
+            continue
+        for e, kind in extract_entities(cell):
+            if kind in ("code", "path", "cn-ctx", "hexid", "url"):
+                return e.split("/")[-1].strip("`")
+        m = re.search(r"\b([A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*[0-9][A-Za-z0-9]*)\b", cell)
+        if m:
+            return m.group(1)
+    return None
+
+
 def default_subject(note_stem: str):
     """文件级默认主语：表格行/粗体列表行本身没主语，用文件名兜底。
 
@@ -1557,11 +1585,13 @@ def extract_claims(body: str, note_stem: str = None):
             # 主语就是值本身（如「- 版本 v0.3.1」抽到 v0.3.1）→ 没有主语可用
             if subj and subj.strip() == m.group(1):
                 subj = None
-            # 表格行 / 粗体列表行没有主语 → 用文件级默认主语兜底。
-            # 表格行例外：`| API 端口 | 9090 |` 的主语是列名而不是文件名，
-            # 用文件名兜底会把同表里的「代理端口 7890」当成对立值（实测误报）。
-            if not subj and not line.lstrip().startswith("|"):
-                subj = dsubj
+            # 表格行 / 粗体列表行没有主语 → 表格取「端口」前的修饰词（API/代理），
+            # 列表行用文件级默认主语兜底
+            if not subj:
+                if line.lstrip().startswith("|"):
+                    subj = table_subject(line, key)
+                else:
+                    subj = dsubj
             out.append({"key": key, "value": m.group(1), "line": i,
                         "raw": line.strip()[:160], "subject": subj})
     return out
