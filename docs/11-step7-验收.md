@@ -20,10 +20,30 @@
 四条覆盖：值比对（contradicted）、新旧值判定（stale/medium）、置信度降级（low(抄写)）、
 循环证据防护（note_copy 排除）。
 
-### 循环证据：fixture 3 的价值
+### 循环证据：fixture 4 的价值（2026-12-08 重测更正）
 
-修 `is_note_copy()` 之前，第 3 条会判成 **contradicted（8080 ≠ 7890）** —— 拿另一篇笔记的旧副本
-否定本篇。这正是「笔记 A 说 7890 / 笔记 B 展示旧版 8080 → 互相否定」的最小复现。
+**原来的说法是「修 `is_note_copy()` 之前会判 contradicted」，用 git 旧版代码复跑后不成立** ——
+`6aaab74^` 的旧版跑同一 fixture 也是 `unverifiable`，但原因完全不同：旧版还没做
+「code-kind 短实体」，`ledgerd`（7 字符裸词）压根没被当主提取出来，claim 无主语 → 不判定。
+两个原因叠在一起，用旧版对照会掩盖真正的差异。
+
+正确的对照是**关掉防护本身**（进程内 monkeypatch，不动源码）：
+
+```python
+amk.is_note_copy = lambda msg: False        # 只在本进程
+sys.argv = ["amk","dream","--vault","vault","--out","out_nocopy","--state-db","state.db","--all"]
+```
+
+实测结果（同一 fixture、同一天）：
+
+| `is_note_copy` | p003 test-loop.md | 证据 | proposed_edit |
+|---|---|---|---|
+| **关掉** | `contradicted / high` | `role=tool`，excerpt 是 `1\|# 代理端口备份 2\| 3\|\`ledgerd\` 的端口是 8080。` | `7890` → **`8080`（错的）** |
+| **开启**（现行） | `unverifiable / low` | — | 不产出 |
+| note | | | 「扫了 4 个实体，无对立值证据（部分证据是笔记副本，已排除）」 |
+
+这就是「拿另一篇笔记的旧副本否定本篇」的最小复现：关掉防护，dream 会主动把一条正确的事实
+改成错的，而且是 `high` 置信度。
 
 修后判定链：唯一证据 `tool_name=read_file` → 排除 → `note_copy_hit=True` → note 写
 「（部分证据是笔记副本，已排除）」。不静默丢弃。
@@ -38,24 +58,28 @@
 role=`tool` 的行 `tool_name` 有值、`tool_calls` 为空，`content` 是工具输出。这是造 fixture 2 前
 先查真库 `SELECT tool_calls FROM messages WHERE tool_name='read_file'` 得到的实际形状。
 
-## 2. 实际判定结果
+## 2. 实际判定结果（2026-12-08 复跑）
 
 ```
-contradicted 1 · stale 1 · unverifiable 1
+contradicted 1 · stale 1 · unverifiable 2
+
 p001 test-contradicted.md      contradicted  high        claim=8080
 p002 test-copy.md              unverifiable  low(抄写)     claim=-
-p003 test-stale.md             stale         low         claim=v2.5.0
+p003 test-loop.md              unverifiable  low         claim=-
+p004 test-stale.md             stale         medium      claim=v2.5.0
 ```
 
-### 与期望的两处差异（都是设计约束，不是缺陷）
+### 与首版报告的两处变化（都在 `6aaab74` 修掉）
 
-**① `stale` 只能是 `low`，拿不到 `high`。** 判定链是 `role='tool' → contradicted`、
-`role='user' 且晚于 note → stale`，而 confidence 规则（D2）规定 **user 不参与可信度提升** ——
-用户陈述「qmd 升到 v2.5.3 了」不足以为「运行时事实」。要 stale/high 必须放宽 D2，不建议。
+**① `stale` 从 `low` 提到 `medium`。** 首版统一给 low，结果是 stale 和 unverifiable 在
+`dream-status` 里长得一样，人工审核时容易被跳过。现行规则：`role=tool` → `high`；
+`role=user` 且时间晚于 note → `medium`（用户说「升到 v2.5.3 了」比笔记新，但不是运行时实测，
+不给 high）。**D2 没破** —— medium 仍严格低于 tool 输出的 high。
+对照实测（同一 fixture）：旧版 `stale / low` → 现行 `stale / medium`。
 
-**② 原本期望 `unverifiable / low(抄写)` 在旧代码下产不出来。** 旧版 unverifiable 分支把
-confidence 写死成 `low`，抄写标记只存在于 `contradicted`/`stale` 路径。已补 `copy_hit` 标志
-（本 note 是否有实体只剩抄写候选），unverifiable 时输出 `low(抄写)` 并在 note 里注明。
+**② `unverifiable` 分支现在携带抄写标记。** 旧版把 confidence 写死成 `low`，抄写标记只存在于
+contradicted/stale 路径。现在补了 `copy_hit` 标志（本 note 是否有实体只剩抄写候选），
+unverifiable 时输出 `low(抄写)` 并在 note 里注明「候选会话全是读过本文的抄写型」。
 
 ## 3. 人工审核记录
 
@@ -64,8 +88,9 @@ confidence 写死成 `low`，抄写标记只存在于 `contradicted`/`stale` 路
 | id | 结论 | 理由 |
 |---|---|---|
 | p001 | **accept** | 证据 message #2 是 `role=tool` 的进程输出 `freellmapi server started, listening on port 3001`，与 fact 的 8080 直接矛盾。tool 输出是运行时事实，可信 → 改。 |
-| p003 | **accept（不 apply）** | 证据是 user 陈述，值与 fact 矛盾（v2.5.3 vs v2.5.0）但来源可信度不足（D2 不给 high）。作为 stale/low 保留待人工确认，本轮不写。 |
+| p004 | **accept（不 apply）** | 证据是 user 陈述 `qmd version v2.5.3 installed successfully`，值与 fact 矛盾（v2.5.3 vs v2.5.0）但来源是用户口述、不是实测 → medium，保留待人工确认，本轮不写。 |
 | p002 | **无需审核** | unverifiable 不产出 `proposed_edit`。原因合理：唯一候选会话是读过本文全文的抄写型，它的「命中」是抄写完整度不是使用证据。 |
+| p003 | **无需审核（防护生效）** | 唯一「证据」是另一篇笔记的 read_file 副本；关掉防护会变成 `contradicted/high` 并把 7890 改成 8080（错）。现已排除，note 明示「部分证据是笔记副本，已排除」。 |
 
 ## 4. apply 精确性（前后 git diff）
 
