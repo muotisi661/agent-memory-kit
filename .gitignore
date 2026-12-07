@@ -17,3 +17,8 @@ Thumbs.db
 
 # 记忆库运行时产物（如果你把自己的 vault 也提交上来）
 # archive/reports/*.tmp
+
+# Step 7 fixture 生成物（rebuild.sh 可重建，不入库）
+tests/step7/vault/
+tests/step7/state.db
+tests/step7/out/

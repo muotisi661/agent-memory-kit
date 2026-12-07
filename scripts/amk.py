@@ -1476,10 +1476,12 @@ def sha256_file(p: Path) -> str:
 def dream_safe_write(path: Path, text: str, tmp_dir: Path) -> None:
     """原子写：tmp 落在 dream-output/.tmp/，同卷 os.replace，跨卷 shutil.move。
 
-    物理保证：本函数（以及整个 dream 代码路径）拒绝任何指向 agent-memory/ 的目标。
+    物理保证：本函数（以及整个 dream 代码路径）拒绝任何指向 L1 记忆目录的目标。
+    判定用「目录段相等」而不是子串：`.../agent-memory-kit/tests/...` 是工具自身目录，
+    不该被拦（子串匹配实测误伤，导致 kit 内跑 fixture 直接 RuntimeError）。
     """
-    if "agent-memory" in str(path).replace("\\", "/"):
-        raise RuntimeError(f"dream 不得写 agent-memory/：{path}")
+    if any(part == FLAT_DIR for part in Path(path).parts):
+        raise RuntimeError(f"dream 不得写 {FLAT_DIR}/：{path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp = tmp_dir / f"{path.name}.{os.getpid()}.tmp"
@@ -1606,13 +1608,18 @@ def is_year_like(val: str, text: str, end: int) -> bool:
 def claim_subject(line: str):
     """claim 的主语（服务名/文件名），用于排除「证据里是另一个服务的端口」这类张冠李戴。
 
-    版本号不能当主语：`0.0.0` 是 `0.0.0.0` 的前缀（实测被当成 subject，
-    结果拿同一个表格里的 API 端口 9090 去否定代理端口 7890）。
+    只看「端口/版本」**之前**的部分：同一行后面的路径/URL 不是主语
+    （实测 `` `freellmapi` 的端口是 8080。服务目录 `<PROJECT_DIR>/freellmapi/` ``
+    抽成了 Hermes —— 路径抢了主语）。
+    版本号也不能当主语：`0.0.0` 是 `0.0.0.0` 的前缀。
     """
-    for e, kind in extract_entities(line):
+    mk = re.search(r"(?:端口|版本|(?<![A-Za-z])port(?![A-Za-z])|(?<![A-Za-z])version(?![A-Za-z]))",
+                   line, re.IGNORECASE)
+    head = line[:mk.start()] if mk else line
+    for e, kind in extract_entities(head):
         if kind in ("code", "cn-ctx", "url", "path", "hexid"):
             return e.split("/")[-1].strip("`") or None
-    m = re.search(r"`([^`]{3,40})`", line)
+    m = re.search(r"`([^`]{3,40})`", head)
     return m.group(1) if m else None
 
 
@@ -1817,6 +1824,7 @@ def cmd_dream(args):
                     note_ts = datetime.strptime(t["verified"], "%Y-%m-%d").timestamp()
                 except ValueError:
                     pass
+            copy_hit = False      # 本 note 是否有实体「只剩抄写候选」（unverifiable 时据此标 low(抄写)）
             ents = extract_entities(t["body"])
             claims = extract_claims(t["body"], t["path"].stem)
             ftype = classify_fact_type(t["body"])
@@ -1865,6 +1873,7 @@ def cmd_dream(args):
                               "density": h / session_msg_count(cur, s, cnt_cache)}
                              for s, h, t0 in rows]
                     copy_only = True
+                    copy_hit = True
                 cands.sort(key=lambda x: -x["density"])
                 top = cands[:5]
 
@@ -1942,9 +1951,10 @@ def cmd_dream(args):
                 item = {"target": rel, "sha": sha256_file(t["path"]), "fact_type": ftype,
                         "verified": t["verified"], "age": t["age"],
                         "verdict": "unverifiable",
-                        "confidence": "low" if checked else "low",
+                        "confidence": "low(抄写)" if copy_hit else "low",
                         "claim": None, "evidence": None,
-                        "note": f"扫了 {checked} 个实体，无对立值证据"}
+                        "note": f"扫了 {checked} 个实体，无对立值证据"
+                                + ("（候选会话全是读过本文的抄写型）" if copy_hit else "")}
                 counters["unverifiable"] += 1
             items.append(item)
 
