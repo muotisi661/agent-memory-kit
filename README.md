@@ -162,13 +162,31 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 | `amk.py promote --vault PATH` | 把过长的 L0 条目下沉到 L1，替换成指针（`--dry-run` 预览） |
 | `amk.py stats --vault PATH` | 各层文件数 / 字符数 / 占用率 / 最近更新 |
 | `amk.py archive --vault PATH --file F` | 一次性内容归档到 `archive/YYYY-MM/` |
+| `amk.py audit-entities --vault PATH` | 实体抽取审计：每篇 fact 的实体 → state.db 命中的 top 会话 |
+| `amk.py dream --vault PATH` | 离线纠错：历史会话里的对立值 → 提案（只写 `dream-output/`，不碰 L1） |
+| `amk.py dream-apply RUN --yes` | 应用提案（默认 dry-run，校验 sha256，`--only p001` 可选条） |
+| `amk.py dream-status --vault PATH` | 提案 pending/applied 状态 + 锁 + 最新 runtime 摘要 |
+| `amk.py verify --vault PATH` | **状态实测**：路径/命令/端口/配置此刻是否成立 → `dream-output/runtime-<date>.md` |
 
 ```bash
 # 典型的维护节奏
 amk.py lint --vault "$VAULT"          # 每周
 amk.py promote --vault "$VAULT"       # L0 到 85% 时
 amk.py boot --vault "$VAULT" --query "上次那个部署脚本放哪了"
+amk.py verify --vault "$VAULT"        # 想确认「笔记里写的路径/端口现在还在不在」
 ```
+
+### dream 与 verify 的分工
+
+| | `dream` | `verify` |
+|---|---|---|
+| 证据 | 历史会话（state.db，离线） | 此刻本机（`netstat` / `which` / `Path.exists()`） |
+| 判什么 | 端口 / 版本有没有对立值 | 路径 / 命令 / 端口 / 配置值现在成不成立 |
+| 产物 | `dream-output/<run>/manifest.json`，可 apply | `dream-output/runtime-<date>.md`，**不可 apply** |
+| 是否刷新 `verified` | apply 时由人决定 | **从不**（实测只证明单个值今天对） |
+
+`verify` 的命令白名单写死在代码里（四个 `probe_*` 函数），笔记正文只提供参数；它不执行笔记里的
+任何字符串。想让它成为「每天跑一次」的轻量检查是安全的，让它和 `dream` 合并则不是。
 
 `promote` 的安全设计：
 

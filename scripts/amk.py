@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -1674,15 +1675,18 @@ def extract_claims(body: str, note_stem: str = None):
     out = []
     dsubj = default_subject(note_stem) if note_stem else None
     for i, line in enumerate(body.split("\n"), 1):
+        # 先剥 IP 主体：`127.0.0.1:7890` 里的 127 不是端口（实测被抽成端口 127）。
+        # 必须在匹配前剥，否则「端口」键前面只要出现 IP 就会张冠李戴。
+        scan = strip_ipliteral(line)
         for key, pat in CLAIM_PATTERNS:
-            ms = list(pat.finditer(line))
+            ms = list(pat.finditer(scan))
             # 一行里出现多个同类值 → 主语和值无法一一对应（实测会把 7890 和 443 混在一行里
             # 判成「443 应该是 2222」），直接跳过该行这类 claim
             if len(ms) != 1:
                 continue
             m = ms[0]
             # 2026 这类年份不是端口（`hindsight-export-2026-06-30` 实测被抽成端口）
-            if key == "端口" and is_year_like(m.group(1), line, m.end()):
+            if key == "端口" and is_year_like(m.group(1), scan, m.end()):
                 continue
             subj = claim_subject(line)
             # 主语就是值本身（如「- 版本 v0.3.1」抽到 v0.3.1）→ 没有主语可用
@@ -2134,6 +2138,20 @@ def cmd_dream_apply(args):
     return 0
 
 
+def _print_runtime_summary(out_root: Path):
+    """最新 runtime 报告摘要。只显示，不参与 pending/applied 计数 —— 实测不能 apply。"""
+    rt = sorted(out_root.glob("runtime-*.md"), key=lambda p: p.name, reverse=True)
+    if not rt:
+        return
+    head = read_text(rt[0])[:1500]
+    m = re.search(r"^- 结果: (.+)$", head, re.MULTILINE)
+    when = re.search(r"^# runtime 实测报告 — (.+)$", head, re.MULTILINE)
+    print(f"\n🩺 最新 runtime 报告：{rt[0].name}" + (f"（{when.group(1)}）" if when else ""))
+    if m:
+        print(f"   {m.group(1)}")
+    print("   实测不进 apply，只作参考")
+
+
 def cmd_dream_status(args):
     out_root = Path(args.out).expanduser().resolve()
     if not out_root.exists():
@@ -2143,6 +2161,7 @@ def cmd_dream_status(args):
                   reverse=True)
     if not runs:
         print("还没有任何 dream 提案")
+        _print_runtime_summary(out_root)
         return 0
     print(f"{'run':<40}{'生成时间':<21}{'条数':>5}{'pending':>9}{'applied':>9}{'其他':>7}")
     for r in runs:
@@ -2168,6 +2187,371 @@ def cmd_dream_status(args):
               f"({'运行中' if alive else '**进程已死 → 可安全删除**'})，开始于 {info.get('start_time')}")
     else:
         print("\n🔓 无 .dream-lock（没有 dream 在运行）")
+    _print_runtime_summary(out_root)
+    return 0
+
+
+# ---------------------------------------------------------------- verify（C 方案：状态实测）
+#
+# 与 dream 的分工（2026-12-08 拍板）：
+#   dream  = 离线读历史会话，一次都不碰系统
+#   verify = 此刻实测本机状态，只产 runtime-<date>.md，不进 manifest、不产 proposed_edit
+#
+# 分开的理由：dream 的痕迹只在 state.db（只读）。把外部命令塞进 dream，
+# 攻击面就从「读数据库」扩到「跑 shell」—— 一篇被污染的笔记就能变成 RCE 的入口。
+#
+# 不可破的四条：
+#   1. 白名单在代码里写死（下面四个 probe_* 函数），绝不把 note 正文当命令字符串执行。
+#   2. note 只提供「参数」：端口必须纯数字、命令名过 _SAFE_ARG_RE、路径过盘符/POSIX 前缀，
+#      且一律以 argv 列表传 subprocess（shell=False）。
+#   3. 每条外部命令带超时 + 输出上限：一条 netstat 挂住不能拖死整个 verify。
+#   4. 输出走 dream_safe_write()，保住「整个工具只有一条写路径」。
+
+RUNTIME_PROBE_TIMEOUT = 5          # 单条外部命令超时（秒）
+RUNTIME_OUT_BYTES = 1 << 19        # 512 KiB 输出上限（netstat -ano 全量约 20-60 KiB）
+RUNTIME_EXCERPT = 160              # 报告里单条证据的最大长度
+
+# 参数白名单：命令名要落进 _SAFE_ARG_RE；路径允许空格/中文（项目目录就带空格），
+# 但仍禁止 shell 元字符 —— 即使我们从不 shell=True，双保险不能省。
+_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9._\\/:\-]+$")
+_SAFE_PATH_RE = re.compile("^[^`\"'|&;<>$\\x00-\\x1f*?]+$")
+_WIN_ABS_RE = re.compile(r"[A-Za-z]:[\\/][^`'\"|)（），。；;]*")
+_POSIX_ABS_RE = re.compile(r"(?<![\w/])/(?:usr|opt|etc|var|home|srv|root|bin|sbin|tmp)/[^`'\"|)（），。；;]*")
+_CFG_EXT_RE = re.compile(r"\.(?:ya?ml|json|toml|ini|conf|cfg|properties)$", re.I)
+
+_RT_NEG = re.compile(r"不存在|不再存在|已经没了|已(?:经)?(?:被)?(?:删除|卸载|移除|失效|清理|废弃)")
+_RT_SAMPLE = re.compile(r"示例|例如|假设|比如|如:|如：|示意|形如|实测案例|误报|假阳|教训|旧版|占位")
+_LOCAL_PORT_CUE = re.compile(
+    r"监听|LISTEN|本机|本地|在跑|运行中|已启动|正在运行|127\.0\.0\.1|0\.0\.0\.0|localhost", re.I)
+# 「7890 无 LISTENING（没跑）」是在说「它没在跑」，不是「它在跑」的声明。
+# 当成声明会报「端口未监听」，等于把笔记里的排障记录当故障。
+_PORT_NEG = re.compile(r"无\s*LISTEN|未监听|没有监听|不在听|没在跑|已停止|已关闭|已退出|已挂")
+# 命令声明必须是声明式措辞。只要求「整行出现『命令』」会把
+# `SELECT ... FROM` / `npm install -g` / `Loading plugin` 全当成命令名
+# （实测真库 25 条不一致里 22 条是这种，噪声直接盖掉信号）。
+_CMD_DECL = re.compile(
+    r"`([A-Za-z0-9][A-Za-z0-9._\-]{1,40})`\s*(?:命令|CLI|可执行文件?)?\s*"
+    r"(?:已安装|可用|在\s*PATH|可直接运行|能直接跑)")
+
+
+def _host_flavor() -> str:
+    """本机路径形式：windows → 只认盘符路径；否则只认 POSIX 路径。
+
+    跨平台的路径一律跳过（实测：Windows 上把 `/usr/local/bin/mihomo` 当路径探测，
+    29 篇里所有描述云主机的路径都会变成假阳性 —— 它们是「另一台机器」的事实）。
+    """
+    return "windows" if os.name == "nt" else "posix"
+
+
+def _run_probe(argv, timeout=RUNTIME_PROBE_TIMEOUT):
+    """跑白名单命令，返回 (returncode|None, 文本输出, 错误说明)。永不抛异常。"""
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000      # CREATE_NO_WINDOW：不弹黑框
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        return None, "", f"超时 {timeout}s"
+    except (OSError, ValueError) as e:
+        return None, "", f"无法执行：{e}"
+    buf = (p.stdout or b"") + (p.stderr or b"")
+    text = buf[:RUNTIME_OUT_BYTES].decode("utf-8", "replace")
+    return p.returncode, text, "" if p.returncode == 0 else f"退出码 {p.returncode}"
+
+
+# ---- C1 路径存在性 -------------------------------------------------
+
+def probe_path(path_str: str):
+    if not _SAFE_PATH_RE.match(path_str or ""):
+        return None, "路径含 shell 元字符，跳过"
+    if os.name == "nt":
+        # 盘符不可用（外接盘没挂载）≠ 路径被删。混在一起会把「插着移动硬盘时的笔记」
+        # 全报成失效（实测 E: 盘未挂载时 UsbEAm 路径被判不存在）。
+        m = re.match(r"^([A-Za-z]):", path_str)
+        if m and not Path(f"{m.group(1)}:/").exists():
+            return None, f"盘符 {m.group(1)}: 当前不可用（外接盘未挂载/已移除）"
+    try:
+        p = Path(path_str)
+        if p.exists():
+            return True, "目录存在" if p.is_dir() else "文件存在"
+        return False, "路径不存在"
+    except OSError as e:
+        return None, f"探测失败：{e}"
+
+
+# ---- C2 命令可用性 -------------------------------------------------
+
+def probe_command(name: str):
+    if not _SAFE_ARG_RE.match(name or "") or "/" in name or "\\" in name:
+        return None, "不是合法命令名，跳过"
+    hit = shutil.which(name)
+    if hit:
+        return True, f"在 PATH：{hit}"
+    return False, f"{name} 不在 PATH"
+
+
+# ---- C3 端口实况 ---------------------------------------------------
+
+def probe_port_listen(port):
+    try:
+        n = int(str(port).strip())
+    except (TypeError, ValueError):
+        return None, "端口不是数字"
+    if not (1 <= n <= 65535):
+        return None, "端口越界"
+    pat = re.compile(rf"[:\]]{n}\s+\S+\s+LISTEN", re.I)
+    if os.name == "nt":
+        rc, out, err = _run_probe(["netstat", "-ano", "-p", "TCP"])
+        if rc is None:
+            return None, err
+        hits = [ln.strip() for ln in out.splitlines() if pat.search(ln)]
+        if hits:
+            return True, hits[0][:RUNTIME_EXCERPT]
+        rc2, out2, _ = _run_probe(["netstat", "-ano", "-p", "UDP"])
+        hits2 = [ln.strip() for ln in out2.splitlines() if re.search(rf"[:\]]{n}\s+\S+\s+[*\d]", ln)]
+        if hits2:
+            return True, "UDP " + hits2[0][:RUNTIME_EXCERPT]
+        return False, f"TCP/UDP {n} 无监听"
+    rc, out, err = _run_probe(["ss", "-lntu"])
+    if rc is None:
+        rc, out, err = _run_probe(["netstat", "-lntu"])
+    if rc is None:
+        return None, err
+    hits = [ln.strip() for ln in out.splitlines() if re.search(rf"[:\]]{n}\s", ln)]
+    if hits:
+        return True, hits[0][:RUNTIME_EXCERPT]
+    return False, f"TCP/UDP {n} 无监听"
+
+
+# ---- C4 配置值 -----------------------------------------------------
+
+def probe_config_value(cfg_path: str, key: str, claimed: str):
+    p = Path(cfg_path)
+    if not p.exists():
+        return None, f"配置文件不存在：{cfg_path}"
+    try:
+        text = read_text(p)[:200000]
+    except (OSError, UnicodeDecodeError) as e:
+        return None, f"读取失败：{e}"
+    m = re.search(rf"(?mi)^\s*[\"']?{re.escape(key)}[\"']?\s*[:=]\s*(.+?)\s*$", text)
+    if not m:
+        return None, f"文件里找不到键 {key}"
+    actual = re.split(r"\s+#", m.group(1).strip().strip("\"'"))[0].strip()
+    ok = actual.lower() == (claimed or "").strip().strip("\"'").lower()
+    return ok, f"实际 {key} = {actual}"
+
+
+# ---- 声明抽取（只认反引号里的 token）-------------------------------
+
+def extract_runtime_claims(body: str, note_stem: str = None):
+    """抽「可实测」的 C 类声明。返回 [{kind, arg, text, line, expect}]。
+
+    只认反引号包住的 token：散文里的路径十有八九是举例，硬抽会把报告淹掉，
+    而报告一旦噪声大过信号，人就不看了 —— 等于零。
+    """
+    host = _host_flavor()
+    port_claims = {}
+    for c in extract_claims(body, note_stem):
+        if c["key"] == "端口":
+            port_claims.setdefault(c["line"], c)
+
+    out, seen = [], set()
+
+    def add(kind, arg, text, line, expect=True, skip=None):
+        k = (kind, str(arg))
+        if k in seen:
+            return
+        seen.add(k)
+        out.append({"kind": kind, "arg": arg, "text": text, "line": line,
+                    "expect": expect, "skip": skip})
+
+    for i, line in enumerate(body.split("\n"), 1):
+        if _RT_SAMPLE.search(line):
+            continue                                   # 「例如 `D:\x`」不是真事实
+        cfgm = None                                    # 本行的配置文件（供 C4 用）
+
+        for m in re.finditer(r"`([^`\n]{3,240})`", line):
+            tok = m.group(1).strip()
+            # 否定要按 token 判，不能按整行：
+            # 「`agent-memory-kit`（校正，原记 `~/projects/` 不存在）」里「不存在」说的是别的路径，
+            # 行级判定会把这条真事实判成「声称已移除」→ 误报（实测踩到）。
+            neg = bool(_RT_NEG.search(line[max(0, m.start() - 10): m.end() + 25]))
+            # 路径 token 里允许空格（<PROJECT_DIR>/...），所以按整串判
+            if _WIN_ABS_RE.fullmatch(tok) or _POSIX_ABS_RE.fullmatch(tok):
+                if any(x in tok for x in ("...", "…", "<", ">")):
+                    add("path", tok, tok, i, skip="占位符/模板路径，不是具体路径")
+                    continue
+                if _CFG_EXT_RE.search(tok):
+                    cfgm = tok
+                    continue                           # 配置文件 → 走 C4
+                win = bool(_WIN_ABS_RE.fullmatch(tok))
+                if (win and host != "windows") or (not win and host != "posix"):
+                    # 跨平台路径：描述的是另一台机器（云主机/容器），本机测了必错。
+                    # 记成 skipped 而不是丢掉 —— 让人看见「这条没测，因为跨平台」。
+                    add("path", tok, tok, i, expect=not neg,
+                        skip=f"跨平台路径（本机是 {_host_flavor()}），可能是另一台机器")
+                else:
+                    add("path", tok, tok, i, expect=not neg)
+                continue
+
+        # C2 命令：只认「`整串是一个命令名` + 声明式措辞」
+        for m in _CMD_DECL.finditer(line):
+            name = m.group(1)
+            if "." in name and not name.lower().endswith((".exe", ".cmd", ".bat", ".ps1")):
+                continue                               # `participle` 这类包名不是命令
+            add("command", name, name, i, expect=not bool(_RT_NEG.search(line)))
+
+        # C3 端口：只有同一行有「本机/监听/在跑」之类线索才探测
+        if i in port_claims and _LOCAL_PORT_CUE.search(line) and not _PORT_NEG.search(line):
+            c = port_claims[i]
+            add("port", c["value"], c["raw"], i)
+
+        # C4 配置值：同一行的「配置文件 + 键 + 值」三元组
+        if cfgm and _SAFE_PATH_RE.match(cfgm):
+            for m in re.finditer(r"`([A-Za-z0-9_.\-]{2,40})`\s*(?:=|:|为|是)\s*`?([A-Za-z0-9_.\-]{1,40})`?", line):
+                key, val = m.group(1), m.group(2)
+                if key.endswith((".yaml", ".yml", ".json", ".toml", ".ini", ".conf", ".cfg")):
+                    continue
+                add("config", (cfgm, key, val), f"{cfgm}: {key}={val}", i)
+    return out
+
+
+def run_runtime_claim(claim: dict):
+    """按 kind 分派到硬编码的探测函数。返回 (ok|None, detail)。"""
+    if claim.get("skip"):
+        return None, claim["skip"]
+    kind, arg = claim["kind"], claim["arg"]
+    if kind == "path":
+        return probe_path(arg)
+    if kind == "command":
+        return probe_command(arg)
+    if kind == "port":
+        return probe_port_listen(arg)
+    if kind == "config":
+        return probe_config_value(*arg)
+    return None, "未知类型"
+
+
+_KIND_LABEL = {"path": "路径存在", "command": "命令可用", "port": "端口监听", "config": "配置值"}
+
+
+def _short(s: str, n: int = 60) -> str:
+    """表格里保留头尾：纯截断会把 `.../real/tool.txt` 切成 `.../rea`，看着像另一个东西。"""
+    s = str(s)
+    if len(s) <= n:
+        return s
+    return s[: n - 26] + " … " + s[-23:]
+
+
+def cmd_verify(args):
+    vault = Path(args.vault).expanduser().resolve()
+    out_root = Path(args.out).expanduser().resolve()
+    tmp_dir = out_root / DREAM_TMP_NAME
+    mem_root = vault / FLAT_DIR
+    if not mem_root.is_dir():
+        mem_root = vault
+
+    targets = []
+    for sub in ("facts", "procedures"):
+        d = mem_root / sub
+        if not d.exists():
+            continue
+        for p in sorted(d.glob("*.md")):
+            if args.only and args.only not in p.name:
+                continue
+            targets.append(p)
+
+    rows = []
+    counters = {"passed": 0, "mismatch": 0, "no_listen": 0, "skipped": 0}
+    for p in targets:
+        rel = p.relative_to(vault).as_posix()
+        _fm, body = split_frontmatter(read_text(p))
+        claims = extract_runtime_claims(body, p.stem)
+        for c in claims:
+            ok, detail = run_runtime_claim(c)
+            if ok is None:
+                status = "skipped"
+            elif ok == c["expect"]:
+                status = "passed"
+            elif c["kind"] == "port" and not ok:
+                # 端口没监听 = 可能只是没启动，与「路径被删」不是一回事，单列
+                status = "no_listen"
+            else:
+                status = "mismatch"
+            counters[status] += 1
+            rows.append({"target": rel, "kind": c["kind"], "text": c["text"],
+                         "line": c["line"], "expect": c["expect"],
+                         "status": status, "detail": detail})
+
+    for i, r in enumerate(rows, 1):
+        r["id"] = f"r{i:03d}"
+
+    host_label = "Windows" if _host_flavor() == "windows" else "POSIX"
+    lines = [f"# runtime 实测报告 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", "",
+             f"- vault: `{vault}`",
+             f"- 探测主机: **{host_label}（本机）** · 跨平台路径一律跳过",
+             f"- 扫描: **{len(targets)} 篇** / 可实测声明 **{len(rows)} 条**",
+             f"- 结果: ✅ 通过 **{counters['passed']}** · ❌ 不一致 **{counters['mismatch']}** · "
+             f"⚠ 端口未监听 **{counters['no_listen']}** · ⏭ 跳过 **{counters['skipped']}**",
+             "",
+             "> 有效期是分钟级：端口随时关、路径随时删。本报告**不刷新 `verified`**、"
+             "不进 dream 提案、**不能 apply**。",
+             "> 不一致只说明「此刻本机不是这样」；若这条事实描述的是另一台机器，本条不适用。", ""]
+
+    mism = [r for r in rows if r["status"] == "mismatch"]
+    if mism:
+        lines += ["## ❌ 不一致（需人工处理）", ""]
+        for r in mism:
+            if r["kind"] == "config":
+                claim_txt = f"配置值应为 `{r['text'].split('=')[-1]}`"
+            else:
+                claim_txt = "存在/可用/在跑" if r["expect"] else "不存在/已移除"
+            lines += [f"### {r['id']} `{r['target']}` — {_KIND_LABEL[r['kind']]}",
+                      "",
+                      f"- 正文第 {r['line']} 行：`{r['text'][:RUNTIME_EXCERPT]}`",
+                      f"- 实测：{r['detail']}",
+                      f"- 声称：{claim_txt}",
+                      ""]
+
+    nolisten = [r for r in rows if r["status"] == "no_listen"]
+    if nolisten:
+        lines += ["## ⚠ 声称在跑但没有监听（可能只是没启动）", "",
+                  "| id | 目标 | 行 | 声明 | 实测 |", "|---|---|---|---|---|"]
+        for r in nolisten:
+            lines.append(f"| {r['id']} | `{r['target']}` | {r['line']} | "
+                         f"`{_short(r['text'])}` | {r['detail']} |")
+        lines.append("")
+
+    skpd = [r for r in rows if r["status"] == "skipped"]
+    if skpd:
+        lines += ["## ⏭ 跳过（无法判定）", "",
+                  "| id | 目标 | 类型 | 声明 | 原因 |", "|---|---|---|---|---|"]
+        for r in skpd:
+            lines.append(f"| {r['id']} | `{r['target']}` | {_KIND_LABEL[r['kind']]} | "
+                         f"`{_short(r['text'], 50)}` | {r['detail']} |")
+        lines.append("")
+
+    passed = [r for r in rows if r["status"] == "passed"]
+    if passed:
+        lines += ["## ✅ 实测通过（不刷新 verified）", "",
+                  "> 通过只说明「这一条今天对」，不证明这篇笔记的其他部分对 —— 所以不动 frontmatter。", "",
+                  "| id | 目标 | 类型 | 声明 | 实测 |", "|---|---|---|---|---|"]
+        for r in passed:
+            lines.append(f"| {r['id']} | `{r['target']}` | {_KIND_LABEL[r['kind']]} | "
+                         f"`{_short(r['text'], 60)}` | {_short(r['detail'], 70)} |")
+        lines.append("")
+
+    text_md = "\n".join(lines)
+    if args.dry_run:
+        print(text_md)
+        print(f"\n[dry-run] 未写文件。将写入：{out_root / ('runtime-' + date.today().isoformat() + '.md')}")
+        return 0
+    target = out_root / f"runtime-{date.today().isoformat()}.md"
+    dream_safe_write(target, text_md, tmp_dir)
+    print(f"✔ runtime 报告已写入 {target}")
+    print(f"  通过 {counters['passed']} · 不一致 {counters['mismatch']} · "
+          f"端口未监听 {counters['no_listen']} · 跳过 {counters['skipped']}"
+          f"（{len(targets)} 篇 / {len(rows)} 条声明）")
     return 0
 
 
@@ -2277,6 +2661,13 @@ def build_parser():
     add_vault(sp)
     sp.add_argument("--out", default=DREAM_DEFAULT_OUT, help="提案输出根目录")
     sp.set_defaults(func=cmd_dream_status)
+
+    sp = sub.add_parser("verify", help="C 方案：实测本机状态（路径/命令/端口/配置）→ runtime-<date>.md")
+    add_vault(sp)
+    sp.add_argument("--out", default=DREAM_DEFAULT_OUT, help=f"报告输出根目录（默认 {DREAM_DEFAULT_OUT}）")
+    sp.add_argument("--only", help="只处理文件名含该子串的笔记")
+    sp.add_argument("--dry-run", action="store_true", help="只打印报告，不写文件")
+    sp.set_defaults(func=cmd_verify)
 
     return p
 
