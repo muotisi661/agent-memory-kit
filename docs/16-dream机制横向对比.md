@@ -92,7 +92,24 @@
 - **最该补的两件**：① 语义矛盾检测（现在完全空白）；② 衰减（`verified` 超期只是被 lint 报告，不影响任何行为）。
 - **不建议抄的**：全文 store 重写（agentdream/opendreams 风格）。我们的库是人工维护的 Obsidian，重写会覆盖人的排版与措辞；提取式增量更合适。
 
-## 6. 检索命令（可复现）
+## 6. 待办（**未实现**，2026-12-08 排期）
+
+按优先级，两项都还没写代码：
+
+1. **语义矛盾检测**（最高优先）。现状 `dream` 只比数值，不做「同一实体的两个结论冲突」。
+   设计：代码先按同名/别名聚类，模型只回答「是否矛盾 / 哪条更新」；产出 `conflict` 提案
+   （两条原文 + 行号 + date/verified），**不自动修复**，人工裁决后写「新值 + `## History` 旧值」。
+   参照 mneme（冻结裁决）、anda-brain（时间线）、autograph（in-place + History）。
+2. **衰减**。现状 `verified` 超期只被 lint 报告，不影响行为。
+   设计：**绝不删文件**；衰减只体现在 `stats` 展示、提案优先级、`boot` 输出里的过期提示；
+   按现有 30/90/180 天分级。参照 autograph 的 Ebbinghaus、dream-skill 的 `stale` 标记。
+   注意 qmd 没有 freshness 降权能力，不要改它的检索。
+
+**明确不抄**：整库重写（会覆盖人工排版）、自动淘汰（只可借鉴「仅淘汰自己写过的条目」这条边界）。
+
+待办原文记在 vault 的 `agent-memory/facts/dream能力边界与待办.md`（`## 待办 3 & 4`）。
+
+## 7. 检索命令（可复现）
 
 ```bash
 curl -x http://127.0.0.1:7890 -s "https://api.github.com/search/repositories?q=agent+memory+consolidation&sort=stars&per_page=10"
