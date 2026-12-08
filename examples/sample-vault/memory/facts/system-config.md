@@ -11,7 +11,7 @@ verified: 2026-10-14
 ## 机器
 
 - Windows 11 + WSL2，日常在 git-bash 里操作
-- <CPU> / <GPU> / <RAM>
+- <CPU> / <GPU> / <RAM>（按本机实际填写）
 - 本地能跑的最大模型：7B Q4（再大就掉出显存）
 
 ## 工具链

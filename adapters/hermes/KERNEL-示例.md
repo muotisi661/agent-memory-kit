@@ -13,7 +13,7 @@ GitHub 账号：memory/facts/github-account.md
 §
 代码注释用中文，文件名中英混合。改配置优先直接覆盖旧文件，不要并行保留两套。
 §
-本地模型只能跑 7B Q4（<GPU>）。国内网络下 ollama pull 会 SSL 失败，需手动下 GGUF 再 ollama create 导入。
+本地模型只能跑 7B Q4（受显存限制）。国内网络下 ollama pull 会 SSL 失败，需手动下 GGUF 再 ollama create 导入。
 §
 历史迁移记录：memory/facts/memory-migration-2026-10.md
 ```

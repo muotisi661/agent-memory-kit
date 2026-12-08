@@ -38,3 +38,21 @@ tests/step10/vault/
 tests/step10/readme.bak
 tests/step11/vault/
 tests/step12/vault/
+
+# ── 公开仓库默认禁止提交（脱敏规范 §7）──
+# 凭据与私钥
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_ed25519
+id_rsa
+# 数据库与运行产物
+*.db
+*.sqlite
+*.sqlite3
+state.db
+.cache/
+dream-output/
