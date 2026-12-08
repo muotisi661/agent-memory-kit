@@ -168,6 +168,7 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 | `amk.py dream-status --vault PATH` | 提案 pending/applied 状态 + 锁 + 最新 runtime 摘要 |
 | `amk.py verify --vault PATH` | **状态实测**：路径/命令/端口/配置此刻是否成立 → `dream-output/runtime-<date>.md` |
 | `amk.py dream-semantic --vault PATH` | **语义层 dreaming**：断链补缺口（改链/建落点页）+ 目录 wiki 索引 → `dream-output/`，可 apply |
+| `amk.py refresh-index --vault PATH` | 现算统计数字并刷新 `README.md`/`index.md`/`reports/README.md` 的 AUTO 标记块（默认只检查，过期退出码 1） |
 
 ```bash
 # 典型的维护节奏

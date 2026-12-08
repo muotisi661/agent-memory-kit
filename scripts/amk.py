@@ -825,6 +825,15 @@ def cmd_lint(args):
         else:
             print(color(f"  auto_prune 安全：auto_prune=false, retention_days={rd}", C_DIM, c))
 
+    # AUTO 块是否过期：README/index 里的统计数字手写必然过期，只有脚本能保证准
+    for p in _auto_targets(vault, ""):
+        text = read_text(p)
+        if not AUTO_BLOCK_RE.search(text):
+            continue
+        _, n, _ = _fill_auto_blocks(text, vault)
+        if n:
+            warns.append(f"{p.relative_to(vault).as_posix()}: AUTO 统计块与实测不符"
+                         f"（{n} 块）→ amk.py refresh-index --write")
     # 报告
     print()
     for e in errors:
@@ -2848,6 +2857,166 @@ def cmd_dream_semantic(args):
         lock.release()
 
 
+# ---------------------------------------------------------------- refresh-index
+#
+# 索引/说明型文件（README / index / reports/README）里的统计数字，手写必然过期：
+# README 写于 2026-11-07，一个月后概念页 30→45、对话记录 120→166、全库 273→364 全错，
+# 而没人会主动去核对。解法不是「记得更新」，是把数字关进标记块、由脚本现算现写：
+#
+#   <!-- AUTO:STATS:BEGIN -->     统计表（目录 → 篇数）
+#   <!-- AUTO:COUNT:BEGIN dir=x -->  单行数量（reports/README 的「当前数量」）
+#
+# 块外的人工说明（标签规范、归档策略、变更要点）一个字都不碰。块内被重写。
+# 判断是否过期看 `refresh-index --check`（退出码 1 = 有块与实测不符），lint 也会报 E_AUTO_STALE。
+
+AUTO_BLOCK_RE = re.compile(
+    r"<!-- AUTO:(?P<kind>[A-Z]+):BEGIN(?P<args>[^\n]*?)-->(?P<body>.*?)<!-- AUTO:(?P=kind):END -->",
+    re.S)
+
+AUTO_SKIP_DIRS = {"archive", ".obsidian", ".git", "node_modules", "dream-output", ".trash"}
+
+
+def _auto_args(s: str):
+    out = {}
+    for m in re.finditer(r"(\w+)=([^\s]+)", s or ""):
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def _count_md(root: Path) -> int:
+    n = 0
+    for p in root.rglob("*.md"):
+        rel = p.relative_to(root)
+        if any(part in AUTO_SKIP_DIRS or part.startswith(".") for part in rel.parts):
+            continue
+        n += 1
+    return n
+
+
+def _vault_counts(vault: Path):
+    """{(相对路径): 篇数} + 根目录 md 数 + archive 数。口径：按目录，不按语义分类。"""
+    dirs, root_md = [], 0
+    for p in sorted(vault.iterdir()):
+        if not p.is_dir() or p.name in AUTO_SKIP_DIRS or p.name.startswith("."):
+            continue
+        if p.name == "wiki":
+            sub_total = 0                      # 只累加 wiki 子目录；用全表 sum 会连别的目录一起减（实测 -111）
+            for sub in sorted(p.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    n = _count_md(sub)
+                    if n:
+                        dirs.append((f"wiki/{sub.name}", n))
+                        sub_total += n
+            rest = _count_md(p) - sub_total
+            if rest:
+                dirs.append(("wiki（其他）", rest))
+        else:
+            n = _count_md(p)
+            if n:
+                dirs.append((p.name, n))
+    root_md = len([q for q in vault.glob("*.md")])
+    archive = _count_md(vault / "archive") if (vault / "archive").exists() else 0
+    return dirs, root_md, archive
+
+
+def _render_auto(kind: str, args, vault: Path) -> str:
+    if kind == "STATS":
+        dirs, root_md, archive = _vault_counts(vault)
+        total = sum(n for _, n in dirs) + root_md
+        lines = [f"_统计时间：{datetime.now().strftime('%Y-%m-%d %H:%M')} · 口径：按目录数 `*.md`，"
+                 f"不含 `archive/` 与点目录_", "",
+                 "| 目录 | 篇数 |", "|---|---|"]
+        for name, n in dirs:
+            lines.append(f"| `{name}/` | {n} |")
+        if root_md:
+            lines.append(f"| 根目录 `*.md` | {root_md} |")
+        lines += [f"| **合计（不含 archive）** | **{total}** |",
+                  f"| `archive/`（不参与检索） | {archive} |",
+                  f"| **全库** | **{total + archive}** |", "",
+                  "> qmd 索引文件数不等于上表：collection 会忽略 `对话记录/`、`reports/`、"
+                  "`archive/`、`templates/`、`scripts/`。用 `qmd status` 现查，不要抄这里的数。"]
+        return "\n".join(lines)
+    if kind == "COUNT":
+        d = _auto_args(args).get("dir")
+        if d and d != "all":
+            n = _count_md(vault / d) if (vault / d).exists() else 0
+            label = f"`{d}/` 下"
+        else:
+            dirs, root_md, _ = _vault_counts(vault)
+            n = sum(x for _, x in dirs) + root_md
+            label = "全库（不含 archive）"
+        # 只输出值：前缀「当前数量：」由文件里的文字提供，重复写会变成「当前数量：当前数量：…」
+        return f"{label} **{n}** 篇（{date.today().isoformat()} 脚本统计）"
+    return ""
+
+
+def _fill_auto_blocks(text: str, vault: Path):
+    """返回 (新文本, 改动数, 块清单[(kind, args, 旧body, 新body)])。"""
+    changes, report = [], []
+
+    def repl(m):
+        kind, args = m.group("kind"), m.group("args")
+        new_body = _render_auto(kind, args, vault)
+        if not new_body:
+            return m.group(0)
+        old_body = m.group("body").strip("\n")
+        report.append((kind, args.strip(), old_body, new_body))
+        # 「统计时间」每次生成都不同：比对时剔除，否则 --check 永远报过期
+        stable = lambda s: re.sub(r"^_统计时间：.*$", "", s, flags=re.M).strip()
+        if stable(old_body) == stable(new_body):
+            return m.group(0)
+        changes.append(kind)
+        return (f"<!-- AUTO:{kind}:BEGIN{args}-->\n{new_body}\n<!-- AUTO:{kind}:END -->")
+
+    return AUTO_BLOCK_RE.sub(repl, text), len(changes), report
+
+
+def _auto_targets(vault: Path, files_arg: str):
+    names = [x.strip() for x in (files_arg or "").split(",") if x.strip()]
+    if not names:
+        names = ["README.md", "index.md", "reports/README.md"]
+    out = []
+    for n in names:
+        p = vault / n
+        if p.exists():
+            out.append(p)
+    return out
+
+
+def cmd_refresh_index(args):
+    vault = Path(args.vault).expanduser().resolve()
+    if not vault.exists():
+        print(f"vault 不存在：{vault}")
+        return 2
+    targets = _auto_targets(vault, args.files)
+    if not targets:
+        print("没有可处理的目标文件")
+        return 2
+    stale, missing, touched = [], [], 0
+    for p in targets:
+        text = read_text(p)
+        if not AUTO_BLOCK_RE.search(text):
+            missing.append(p.relative_to(vault).as_posix())
+            continue
+        new_text, n, _ = _fill_auto_blocks(text, vault)
+        if n:
+            stale.append(p.relative_to(vault).as_posix())
+            if args.write:
+                tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
+                tmp.write_text(new_text, encoding="utf-8")
+                os.replace(tmp, p)
+                touched += 1
+    mode = "写入" if args.write else "检查"
+    print(f"[{mode}] 扫描 {len(targets)} 个文件：过期 {len(stale)} · 无标记块 {len(missing)}")
+    for s in stale:
+        print(f"  {'✔ 已刷新' if args.write else '✘ 过期'}  {s}")
+    for m in missing:
+        print(f"  - 无 AUTO 块（跳过，需先手工插入标记）：{m}")
+    if args.write:
+        print(f"\n改了 {touched} 个文件。块外内容未动。")
+        return 0
+    return 1 if stale else 0
+
 # ---------------------------------------------------------------- verify（C 方案：状态实测）
 #
 # 与 dream 的分工（2026-12-08 拍板）：
@@ -3388,6 +3557,14 @@ def build_parser():
     sp.add_argument("--timeout", type=int, default=90, help="单次调用超时秒数（默认 90）")
     sp.add_argument("--dry-run", action="store_true", help="只打印提案，不写文件")
     sp.set_defaults(func=cmd_dream_semantic)
+
+    sp = sub.add_parser("refresh-index",
+                        help="现算统计数字并刷新 README/index 的 AUTO 块（默认只检查，过期退出码 1）")
+    add_vault(sp)
+    sp.add_argument("--files", default="",
+                    help="要处理的文件，逗号分隔（默认 README.md,index.md,reports/README.md）")
+    sp.add_argument("--write", action="store_true", help="真正写回；不加则只检查")
+    sp.set_defaults(func=cmd_refresh_index)
 
     return p
 

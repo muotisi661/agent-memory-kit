@@ -32,3 +32,7 @@ tests/step8/cfg/
 # Step 9 fixture 生成物（同上）
 tests/step9/vault/
 tests/step9/out*/
+
+# Step 10 fixture 生成物（同上）
+tests/step10/vault/
+tests/step10/readme.bak
