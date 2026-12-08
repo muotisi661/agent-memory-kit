@@ -199,7 +199,7 @@ hermes mcp test qmd
 Obsidian 也可以挂（需要 Local REST API 插件）：
 
 ```bash
-hermes mcp add obsidian --url http://localhost:27123/mcp
+hermes mcp add obsidian --url http://localhost:<OBSIDIAN_REST_HTTP_PORT>/mcp
 ```
 
 **不必为了记忆系统专门搭 MCP**。Hermes 本来就能 `read_file` / `search_files`，直接用更快。

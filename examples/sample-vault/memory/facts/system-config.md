@@ -23,7 +23,7 @@ verified: 2026-10-14
 
 ## 代理
 
-- 端口见代理客户端当前配置，实测：`curl -x http://127.0.0.1:7890 -sI https://github.com`
+- 端口见代理客户端当前配置，实测：`curl -x <LOCAL_PROXY_URL> -sI https://github.com`
 - 不要凭记忆写端口号 —— 换过三次了
 
 ## 踩过的坑

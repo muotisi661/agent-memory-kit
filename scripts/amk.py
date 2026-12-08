@@ -1472,7 +1472,7 @@ def cmd_audit_entities(args):
 
 # ---------------------------------------------------------------- dream 核心
 
-DREAM_DEFAULT_OUT = "<PROJECT_DIR>/dream-output"
+DREAM_DEFAULT_OUT = os.environ.get("AMK_DREAM_OUT") or "dream-output"
 DREAM_TMP_NAME = ".tmp"
 LOCK_NAME = ".dream-lock"
 
@@ -1604,7 +1604,7 @@ _IPPORT_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?=:)")
 
 
 def strip_ipliteral(text: str) -> str:
-    """`127.0.0.1:7890` → `:7890`。端口值不能取到 IP 的第一段（实测取到 127）。"""
+    """`127.0.0.1:<PORT>` → `:<PORT>`。端口值不能取到 IP 的第一段（实测取到 127）。"""
     return _IPPORT_RE.sub("", text)
 
 
@@ -1621,7 +1621,7 @@ def claim_subject(line: str):
     """claim 的主语（服务名/文件名），用于排除「证据里是另一个服务的端口」这类张冠李戴。
 
     只看「端口/版本」**之前**的部分：同一行后面的路径/URL 不是主语
-    （实测 `` `freellmapi` 的端口是 8080。服务目录 `<PROJECT_DIR>/freellmapi/` ``
+    （实测 `` `<SERVICE>` 的端口是 <PORT>。服务目录 `<SERVICE_DIR>/freellmapi/` ``
     抽成了 Hermes —— 路径抢了主语）。
     版本号也不能当主语：`0.0.0` 是 `0.0.0.0` 的前缀。
     """
@@ -1638,7 +1638,7 @@ def claim_subject(line: str):
 def table_subject(line: str, key: str):
     """表格行/带修饰的声明：主语取「端口」前的修饰词（API 端口 → API、代理端口 → 代理）。
 
-    表格里同一个 key 会出现多次（代理端口 7890 / API 端口 9090），
+    表格里同一个 key 会出现多次（代理端口 <PORT_A> / API 端口 <PORT_B>），
     用文件名兜底会让它们互相否定（实测误报），修饰词才是真正的主语。
     """
     cells = [c.strip() for c in line.strip().strip("|").split("|")]
@@ -1650,7 +1650,7 @@ def table_subject(line: str, key: str):
             w = m.group(1).strip("*` -_")
             if w and w.lower() not in ("的", "个", "该", "此", "本", "号"):
                 return w
-    # 2) 同行其他单元格里的标识符（`| 端口 | 7890 LISTENING（FlClashCore） |`）
+    # 2) 同行其他单元格里的标识符（`| 端口 | <PORT> LISTENING（<PROCESS>） |`）
     for cell in cells:
         if re.search(key_re, cell, re.IGNORECASE):
             continue
@@ -1678,18 +1678,18 @@ def extract_claims(body: str, note_stem: str = None):
     """返回 [{key, value, line, raw, subject}]。只收数值型声明。
 
     subject 是硬要求：没有主语的 claim（如「检查端口 3001 是否开放」）不参与判定 ——
-    实测这条规则漏掉的代价是 5 条全错的 contradicted（3001 vs GitHub 的 443、
-    7890 vs 另一个 MCP 服务的 3000），正是「看似有据可查、实则张冠李戴」。
+    实测这条规则漏掉的代价是 5 条全错的 contradicted（<PORT> vs GitHub 的 443、
+    <PORT> vs 另一个 MCP 服务的 <OTHER_PORT>），正是「看似有据可查、实则张冠李戴」。
     """
     out = []
     dsubj = default_subject(note_stem) if note_stem else None
     for i, line in enumerate(body.split("\n"), 1):
-        # 先剥 IP 主体：`127.0.0.1:7890` 里的 127 不是端口（实测被抽成端口 127）。
+        # 先剥 IP 主体：`127.0.0.1:<PORT>` 里的 127 不是端口（实测被抽成端口 127）。
         # 必须在匹配前剥，否则「端口」键前面只要出现 IP 就会张冠李戴。
         scan = strip_ipliteral(line)
         for key, pat in CLAIM_PATTERNS:
             ms = list(pat.finditer(scan))
-            # 一行里出现多个同类值 → 主语和值无法一一对应（实测会把 7890 和 443 混在一行里
+            # 一行里出现多个同类值 → 主语和值无法一一对应（实测会把 <PORT> 和 443 混在一行里
             # 判成「443 应该是 2222」），直接跳过该行这类 claim
             if len(ms) != 1:
                 continue
@@ -1727,7 +1727,7 @@ def subj_in(text: str, subj: str) -> bool:
 
 
 # tool 消息里的「笔记内容展示」不是运行时证据：会话里 read_file 出来的笔记副本会被当成事实，
-# 于是「笔记 A 说 7890 / 笔记 B 展示旧版 8080」变成拿笔记否定笔记（循环证据）。
+# 于是「笔记 A 说 <NEW_PORT> / 笔记 B 展示旧版 <OLD_PORT>」变成拿笔记否定笔记（循环证据）。
 # read_file 的输出带 `12|` 行号前缀，这是最可靠的识别特征。
 _NOTE_COPY_LINE_RE = re.compile(r"(?m)^\s*\d+\|")
 _NOTE_COPY_TOOLS = {"read_file", "cat", "get_content", "mcp_obsidian_vault_read"}
@@ -3188,7 +3188,7 @@ _RT_NEG = re.compile(r"不存在|不再存在|已经没了|已(?:经)?(?:被)?(?
 _RT_SAMPLE = re.compile(r"示例|例如|假设|比如|如:|如：|示意|形如|实测案例|误报|假阳|教训|旧版|占位")
 _LOCAL_PORT_CUE = re.compile(
     r"监听|LISTEN|本机|本地|在跑|运行中|已启动|正在运行|127\.0\.0\.1|0\.0\.0\.0|localhost", re.I)
-# 「7890 无 LISTENING（没跑）」是在说「它没在跑」，不是「它在跑」的声明。
+# 「<PORT> 无 LISTENING（没跑）」是在说「它没在跑」，不是「它在跑」的声明。
 # 当成声明会报「端口未监听」，等于把笔记里的排障记录当故障。
 _PORT_NEG = re.compile(r"无\s*LISTEN|未监听|没有监听|不在听|没在跑|已停止|已关闭|已退出|已挂")
 # 命令声明必须是声明式措辞。只要求「整行出现『命令』」会把
@@ -3341,7 +3341,7 @@ def extract_runtime_claims(body: str, note_stem: str = None):
 
     for i, line in enumerate(body.split("\n"), 1):
         if _RT_SAMPLE.search(line):
-            continue                                   # 「例如 `D:\x`」不是真事实
+            continue                                   # 「例如 `D:\<PATH>`」不是真事实
         cfgm = None                                    # 本行的配置文件（供 C4 用）
 
         for m in re.finditer(r"`([^`\n]{3,240})`", line):
@@ -3350,7 +3350,7 @@ def extract_runtime_claims(body: str, note_stem: str = None):
             # 「`agent-memory-kit`（校正，原记 `~/projects/` 不存在）」里「不存在」说的是别的路径，
             # 行级判定会把这条真事实判成「声称已移除」→ 误报（实测踩到）。
             neg = bool(_RT_NEG.search(line[max(0, m.start() - 10): m.end() + 25]))
-            # 路径 token 里允许空格（<PROJECT_DIR>/...），所以按整串判
+            # 路径 token 里允许空格（<SERVICE_DIR>/...），所以按整串判
             if _WIN_ABS_RE.fullmatch(tok) or _POSIX_ABS_RE.fullmatch(tok):
                 if any(x in tok for x in ("...", "…", "<", ">")):
                     add("path", tok, tok, i, skip="占位符/模板路径，不是具体路径")
@@ -3504,7 +3504,7 @@ def cmd_verify(args):
 
     def _detail_cell(r):
         r"""通过项里「声称已删除 + 确实不存在」必须写清楚，否则表格读起来像矛盾：
-        `| 路径存在 | D:\...\硬件\ | 路径不存在 |` 放在「实测通过」区里，人第一眼会以为判错了。
+        `| 路径存在 | D:\...\<DIR>\ | 路径不存在 |` 放在「实测通过」区里，人第一眼会以为判错了。
         """
         if r["status"] == "passed" and not r["expect"]:
             return f"符合「已不存在」：{r['detail']}"
@@ -3678,7 +3678,7 @@ def build_parser():
     sp.add_argument("--out", default=DREAM_DEFAULT_OUT, help=f"提案输出根目录（默认 {DREAM_DEFAULT_OUT}）")
     sp.add_argument("--task", choices=["gap", "wiki", "both"], default="gap",
                     help="gap=断链补缺口；wiki=目录索引页；both=两件都做（默认 gap）")
-    sp.add_argument("--model", default="qwen-flash", help="网关模型名（默认 qwen-flash：0.2s、JSON 稳）")
+    sp.add_argument("--model", default="qwen-flash", help="网关模型名（默认 qwen-flash：响应快、JSON 稳定）")
     sp.add_argument("--api-base", help="网关 base_url（默认读 config.yaml / FREELMAPI_BASE_URL）")
     sp.add_argument("--skip", default="", help="额外跳过的顶层目录，逗号分隔")
     sp.add_argument("--min-hits", type=int, default=1, help="断链至少被引用几次才处理（默认 1）")

@@ -112,8 +112,8 @@
 ## 7. 检索命令（可复现）
 
 ```bash
-curl -x http://127.0.0.1:7890 -s "https://api.github.com/search/repositories?q=agent+memory+consolidation&sort=stars&per_page=10"
-curl -x http://127.0.0.1:7890 -s "https://api.github.com/search/repositories?q=llm+agent+dream+memory&sort=stars&per_page=10"
+curl -x <LOCAL_PROXY_URL> -s "https://api.github.com/search/repositories?q=agent+memory+consolidation&sort=stars&per_page=10"
+curl -x <LOCAL_PROXY_URL> -s "https://api.github.com/search/repositories?q=llm+agent+dream+memory&sort=stars&per_page=10"
 ```
 
 检索时间：2026-12-08。上文 star 数与 pushed 日期均为当时值。

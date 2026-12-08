@@ -163,13 +163,16 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 | `amk.py stats --vault PATH` | 各层文件数 / 字符数 / 占用率 / 最近更新 |
 | `amk.py archive --vault PATH --file F` | 一次性内容归档到 `archive/YYYY-MM/` |
 | `amk.py audit-entities --vault PATH` | 实体抽取审计：每篇 fact 的实体 → state.db 命中的 top 会话 |
-| `amk.py dream --vault PATH` | 离线纠错：历史会话里的对立值 → 提案（只写 `dream-output/`，不碰 L1） |
+| `amk.py dream --vault PATH` | 离线纠错：历史会话里的对立值 → 提案（只写 `<cwd>/dream-output/`，不碰 L1；可用 `--out` 或环境变量 `AMK_DREAM_OUT` 改输出目录） |
 | `amk.py dream-apply RUN --yes` | 应用提案（默认 dry-run，校验 sha256，`--only p001` 可选条） |
 | `amk.py dream-status --vault PATH` | 提案 pending/applied 状态 + 锁 + 最新 runtime 摘要 |
 | `amk.py verify --vault PATH` | **状态实测**：路径/命令/端口/配置此刻是否成立 → `dream-output/runtime-<date>.md` |
 | `amk.py dream-semantic --vault PATH` | **语义层 dreaming**：断链补缺口（改链/建落点页）+ 目录 wiki 索引 → `dream-output/`，可 apply |
 | `amk.py refresh-index --vault PATH` | 现算统计数字并刷新 `README.md`/`index.md`/`reports/README.md` 的 AUTO 标记块（默认只检查，过期退出码 1） |
 | `amk.py stamp --vault PATH --files X --by WHO [--model M]` | 把 `updated`/`updated_by`/`model` 写进 frontmatter（替换式，绝不追加；`dream-apply` 会自动调用） |
+
+> 三个 dreaming 子命令的默认输出目录是**当前工作目录下的 `dream-output/`**（可用 `--out` 或
+> `AMK_DREAM_OUT` 覆盖）。这样仓库里不含任何本机绝对路径；cron 里想固定位置，在提示词中显式传 `--out`。
 
 ```bash
 # 每周（或交给 cron；实测 dream 0.4s · verify 0.4s · dream-semantic 23s）
@@ -224,7 +227,7 @@ amk.py stamp --vault "$VAULT" --files X --by agent   # 手工改过文件后补 
 **2026-12-08**
 
 - `dream-semantic`：语义层 dreaming —— 断链补缺口（改链 / 建提取式落点页）+ 目录索引。模型只做判断，正文全是库内原文摘录。
-- `refresh-index`：README/index/各目录 README 的统计数字改为 `<!-- AUTO:STATS -->` 块现算。此前 README 停在 2026-11-07，概念页 30→45、合计 273→364 全是错的，没有任何提醒。
+- `refresh-index`：README/index/各目录 README 的统计数字改为 `<!-- AUTO:STATS -->` 块现算。此前 README 停在 2026-11-07，概念页从三十余篇涨到四十余篇、合计从两百余篇涨到三百余篇，全是错的，没有任何提醒。
 - `stamp`：`updated` / `updated_by` / `model` 写进 frontmatter（**不写文件末尾**），`dream-apply` 落盘后自动盖章。检索上和末尾写法等价（实测 top1 65%→65%、81%→82%），但可被属性面板筛选、能被脚本精确读写。
 - 落点页防自我增殖：`auto-stub` 页不计入断链引用数、不当摘录素材。
 

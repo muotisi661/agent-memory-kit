@@ -1,5 +1,7 @@
 # Step 9 验收报告：dream-semantic（语义层 dreaming）
 
+> 本文中的人名、硬件、路径、用户名、端口、仓库名及运行数据均为示例或脱敏内容。
+
 > 对应 Anthropic《The components of agent memory》里 dreaming 的后两种用法：
 > **(5) 补缺口**（把指向缺失页的链接改指已有页，或补建页面）与 **(2) 建记忆表示**（为目录生成 wiki 索引）。
 > 前两种（纠错、数值对决）已由 Step 7 的 `amk.py dream` 覆盖，状态实测由 Step 8 的 `amk.py verify` 覆盖。
@@ -126,7 +128,7 @@ $ cd tests/step9 && ./rebuild.sh && ./run-step9.sh
 ### 5.1 首跑：模型写的正文不可用
 
 ```
-python scripts/amk.py dream-semantic --vault "<VAULT>" --task both \
+python scripts/amk.py dream-semantic --vault "$HOME/Obsidian Vault" --task both \
   --allow-create --min-create-hits 3 --min-hits 3 --max-targets 8
 → edit 1 · create 7 · keep 1 · 调用 15 次
 ```
@@ -140,7 +142,7 @@ python scripts/amk.py dream-semantic --vault "<VAULT>" --task both \
 | `Docker.md` / `深度学习.md` | frontmatter 是空的 `---\n---` |
 | `Workflow.md` | tags 写成 `[Workflow, AI Agent, ...]`（大写 + 空格） |
 
-根因不是提示词不够狠，而是**给模型的素材只有几行上下文、给的名字却是全库 155 个 stem**，
+根因不是提示词不够狠，而是**给模型的素材只有几行上下文、给的名字却是全库百余个 stem**，
 它就从名字里随机拼句子。加校验（frontmatter/tags/H1/链接存在）后 create 降到 0 ——
 说明「校验严」和「模型写得好」是两件事，不能靠收紧提示词解决。
 
@@ -174,7 +176,7 @@ python scripts/amk.py dream-semantic --vault "<VAULT>" --task both \
 ### 5.4 最终数字
 
 ```
-Phase 1 Index: 155 篇笔记 · 网关 http://127.0.0.1:3001/v1 · 模型 qwen-flash
+Phase 1 Index: 百余篇笔记 · 网关 http://127.0.0.1:<GATEWAY_PORT>/v1 · 模型 qwen-flash
 Phase 2 Gap: 断链目标 29 个（min_hits=3），本次处理 14 个
 Phase 4 Wiki: wiki/concepts/_index.md（33/35 篇）
 → edit 0 · create 10（9 落点页 + 1 索引）· keep 5 · error 0 · 调用 15 次 · 约 60s
@@ -186,7 +188,7 @@ apply 后：
 改了 10 个文件：wiki/concepts/{Workflow,Docker,深度学习,CANN,Cursor,HNSW,IVF,MicroVM,MoE,_index}.md
 ```
 
-全库断链：**256 处 / 171 个目标 → 225 处 / 162 个目标**（笔记 155 → 165 篇）。
+全库断链：**两百余处 / 百余个目标 → 减少约 12%**（笔记篇数增加约 6%）。
 
 落点页样例（`wiki/concepts/MicroVM.md`，正文全是原文）：
 
@@ -210,7 +212,7 @@ apply 后：
 | 目录索引的分组与一句话描述 | 索引分组的「正确性」（模型归纳，人工扫一眼） |
 | 代码块内的链接不误判 | MDX/HTML 注释里的链接（当前按普通行扫） |
 
-代价与成本：155 篇全库一次约 60s / 15 次调用（qwen-flash 走本地 FreeLLMAPI，免费额度）；
+代价与成本：百余篇全库一次约 60s / 15 次调用（qwen-flash 走本地 FreeLLMAPI，免费额度）；
 `--max-calls` 硬预算 + `--max-targets` 限制本次处理量，可以按周增量跑。
 
 ## 7. 复盘：三条可复用的教训

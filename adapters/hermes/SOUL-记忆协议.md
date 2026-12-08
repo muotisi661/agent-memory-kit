@@ -67,8 +67,8 @@ facts / procedures 必填 `verified: YYYY-MM-DD`，按变化速度三档复核�
 日常健康度（真实库是 `vault/agent-memory/` 扁平结构，不要用默认的 nested）：
 
 ```bash
-amk.py stats --vault "<VAULT>" --layout flat   # 各层文件数/字节 + L0 双配额占用
-amk.py lint  --vault "<VAULT>" --layout flat   # frontmatter/标签/死链/L0/auto_prune
+amk.py stats --vault "$HOME/Obsidian Vault" --layout flat   # 各层文件数/字节 + L0 双配额占用
+amk.py lint  --vault "$HOME/Obsidian Vault" --layout flat   # frontmatter/标签/死链/L0/auto_prune
 ```
 
 `flat` 模式下 L0 读 `%LOCALAPPDATA%\hermes\memories\{MEMORY,USER}.md`，两个文件**各自有配额**

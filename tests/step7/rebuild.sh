@@ -18,10 +18,10 @@ verified: 2026-11-01
 
 # 测试：端口过时
 
-`freellmapi` 的端口是 8080。
+`freellmapi` 的端口是 18080。
 
-服务目录 `<PROJECT_DIR>/freellmapi/`，配置在 `config.yaml`，
-上游仓库 https://github.com/muotisi661/freellmapi 。
+服务目录 `/srv/freellmapi/`，配置在 `config.yaml`，
+上游仓库 https://github.com/example/freellmapi 。
 MD
 
 # ── fixture 2：stale（note 之后才出现的新值，来源是用户陈述）
@@ -37,7 +37,7 @@ verified: 2026-11-01
 
 `qmd` 的版本是 v2.5.0。
 
-装在 `<TOOLS_DIR>/qmd/`，索引库在 `<PROJECT_DIR>/qmd-index/`。
+装在 `/opt/qmd/`，索引库在 `/srv/qmd-index/`。
 MD
 
 # ── fixture 3：unverifiable / low(抄写)（唯一候选会话全文读过本文）
@@ -51,9 +51,9 @@ verified: 2026-11-01
 
 # 测试：抄写型会话
 
-`tallybook` 的端口是 8080。
+`tallybook` 的端口是 18080。
 
-服务目录 `<PROJECT_DIR>/tallybook/`，日志写到 `tallybook.log`。
+服务目录 `/srv/tallybook/`，日志写到 `tallybook.log`。
 MD
 
 # ── fixture 4：循环证据（唯一"证据"是另一篇笔记的旧的副本）
@@ -67,9 +67,9 @@ verified: 2026-11-01
 
 # 测试：笔记副本当证据
 
-`ledgerd` 的端口是 7890。
+`ledgerd` 的端口是 17890。
 
-服务目录 `<PROJECT_DIR>/ledgerd/`，日志写到 `run.log`。
+服务目录 `/srv/ledgerd/`，日志写到 `run.log`。
 MD
 
 # ── 证据库（结构与真 state.db 对齐：tool_calls 只出现在 role='assistant' 行）
@@ -101,12 +101,12 @@ def add(sid, role, content, when, tool_calls=None, tool_name=None):
                 (msg_id[0], sid, role, content, ts(when), tool_calls, tool_name))
     cur.execute("INSERT INTO messages_fts_trigram(rowid,content) VALUES(?,?)", (msg_id[0], content))
 
-# ── 会话 1：真实运行时输出，端口 3001
+# ── 会话 1：真实运行时输出，端口 13001
 cur.execute("INSERT INTO sessions VALUES(?,?,?,?)",
             ("fixture-contra", "freellmapi 启动日志", ts("2026-11-20 10:00"), "desktop"))
 add("fixture-contra", "user", "启动一下 freellmapi 看看端口", "2026-11-20 09:59")
 add("fixture-contra", "tool",
-    json.dumps({"output": "freellmapi server started, listening on port 3001", "exit_code": 0}, ensure_ascii=False),
+    json.dumps({"output": "freellmapi server started, listening on port 13001", "exit_code": 0}, ensure_ascii=False),
     "2026-11-20 10:00", tool_name="terminal")
 
 # ── 会话 2：用户在 note 之后提到新版本（stale 的来源）
@@ -119,23 +119,23 @@ cur.execute("INSERT INTO sessions VALUES(?,?,?,?)",
             ("fixture-copy", "整理 test-copy 笔记", ts("2026-11-20 20:00"), "desktop"))
 calls = [{"id": "call_copy01", "type": "function",
           "function": {"name": "read_file",
-                       "arguments": json.dumps({"path": "<PROJECT_DIR>/dream-output/step7-fixture/vault/agent-memory/facts/test-copy.md"})}}]
+                       "arguments": json.dumps({"path": "./dream-output/step7-fixture/vault/agent-memory/facts/test-copy.md"})}}]
 add("fixture-copy", "assistant", "", "2026-11-20 20:00", tool_calls=json.dumps(calls), tool_name="read_file")
 add("fixture-copy", "tool",
     _L.join(["1|---", "2|tags:", "3|  - test", "4|date: 2026-11-01", "5|verified: 2026-11-01", "6|---",
              "7|", "8|# 测试：抄写型会话", "9|",
-             "10|`tallybook` 的端口是 8080。"]),
+             "10|`tallybook` 的端口是 18080。"]),
     "2026-11-20 20:01", tool_name="read_file")
 
-# ── 会话 4：循环证据 —— read_file 展示的是另一篇笔记（旧值 8080），不是运行时输出
+# ── 会话 4：循环证据 —— read_file 展示的是另一篇笔记（旧值 18080），不是运行时输出
 cur.execute("INSERT INTO sessions VALUES(?,?,?,?)",
             ("fixture-loop", "整理旧笔记", ts("2026-11-20 22:00"), "desktop"))
 calls2 = [{"id": "call_loop01", "type": "function",
            "function": {"name": "read_file",
-                        "arguments": json.dumps({"path": "<PROJECT_DIR>/dream-output/old-notes/代理端口备份.md"})}}]
+                        "arguments": json.dumps({"path": "./dream-output/old-notes/代理端口备份.md"})}}]
 add("fixture-loop", "assistant", "", "2026-11-20 22:00", tool_calls=json.dumps(calls2), tool_name="read_file")
 add("fixture-loop", "tool",
-    "1|# 代理端口备份" + _L + "2|" + _L + "3|`ledgerd` 的端口是 8080。" + _L + "4|" + _L + "5|旧笔记，2026-09 记录。",
+    "1|# 代理端口备份" + _L + "2|" + _L + "3|`ledgerd` 的端口是 18080。" + _L + "4|" + _L + "5|旧笔记，2026-09 记录。",
     "2026-11-20 22:01", tool_name="read_file")
 
 con.commit()

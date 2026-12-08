@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 base = Path(os.getcwd())
-B = base.as_posix()                       # <PROJECT_DIR>/agent-memory-kit/tests/step8
+B = base.as_posix()                       # <KIT_DIR>/tests/step8
 
 # ── 探针目标（真实存在的路径 / 配置文件）
 (base / "real").mkdir(parents=True, exist_ok=True)

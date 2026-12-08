@@ -1,5 +1,7 @@
 # Step 8 验收报告：verify（C 方案 · 状态实测）
 
+> 本文中的人名、硬件、路径、用户名、端口、仓库名及运行数据均为示例或脱敏内容。
+
 日期：2026-12-08 ｜ 复跑：`cd tests/step8 && ./rebuild.sh && ./run-step8.sh`
 
 > **verify 不是 dream 的扩展，是独立子系统。** 三题拍板的结论：
@@ -97,7 +99,7 @@
 （volumio 音乐库那篇全是），本机是 Windows → 一律 skipped 并注明原因，不判不存在。剩下 3 条是
 `C:/...`、`hosts_<时间>.bak` 这类占位符。
 
-另有一条值得单独提：`agent-memory-inject插件.md` 里抽出 `<VAULT>\x07gent-memory` ——
+另有一条值得单独提：`agent-memory-inject插件.md` 里抽出 `<VAULT>\agent-memory` ——
 笔记正文里真的存了一个 `\x07`（BEL）控制字符，是写 `\agent-memory` 时 `\a` 被当转义吃了。
 verify 把它标 skipped（含 shell 元字符），但那是**笔记本身的编码 bug**。
 
@@ -125,7 +127,7 @@ verify 把它标 skipped（含 shell 元字符），但那是**笔记本身的�
 | 中文否定词匹配不到 | 「已被删除」里没有连续子串「已删除」（中间夹「被」）→ 否定声明被判成肯定 | `已(?:经)?(?:被)?(?:删除\|卸载\|移除\|失效\|清理\|废弃)` |
 | 行级否定误伤 | 「`agent-memory-kit`（校正，原记 `~/projects/` **不存在**）」→ 整行判否，把存在的东西报成「声称已移除」 | 否定只在 token 前后 10/25 字符内找 |
 | 命令取首词 | `SELECT ... FROM` / `npm install -g` / `Loading plugin` 全被当命令名，25 条不一致里 22 条是这种 | 只认「`整串是一个命令名` + 声明式措辞」（`_CMD_DECL`），整 token 必须匹配命令名字符集 |
-| `IP:PORT` 的 IP 段当端口 | `127.0.0.1:7890` 抽出端口 127（`extract_claims` 没剥 IP 主体，只有 dream 的证据扫描剥了） | `extract_claims` 匹配前先 `strip_ipliteral()` |
+| `IP:PORT` 的 IP 段当端口 | `127.0.0.1:<PORT>` 抽出端口 127（`extract_claims` 没剥 IP 主体，只有 dream 的证据扫描剥了） | `extract_claims` 匹配前先 `strip_ipliteral()` |
 | 盘符未挂载 ≠ 路径被删 | `E:\xw\UsbEAm...` 在 E 盘不存在时报「路径不存在」 | 盘符根不存在 → skipped「外接盘未挂载」 |
 
 另外两处降噪（不是 bug，是判据）：`无 LISTENING（没跑）` 这类排障记录不当「在跑」的声明；

@@ -122,15 +122,15 @@ curl -sL -o styles.css  "https://github.com/coddingtonbear/obsidian-local-rest-a
 **验证**（这一步不能省，见坑 3）：
 
 ```bash
-# 端口：27123 HTTP / 27124 HTTPS，插件设置里可改
-curl -s -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:27123/vault/ | head -c 200
+# 端口：<OBSIDIAN_REST_HTTP_PORT> HTTP / <OBSIDIAN_REST_HTTPS_PORT> HTTPS，插件设置里可改
+curl -s -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:<OBSIDIAN_REST_HTTP_PORT>/vault/ | head -c 200
 # 200 且有 JSON = 通；000 = Obsidian 没开或插件没启用
 ```
 
 接进 Hermes：
 
 ```bash
-hermes mcp add obsidian --url http://127.0.0.1:27123/mcp \
+hermes mcp add obsidian --url http://127.0.0.1:<OBSIDIAN_REST_HTTP_PORT>/mcp \
   --header "Authorization: Bearer <API_KEY>"
 hermes mcp test obsidian
 ```
@@ -152,7 +152,7 @@ hermes mcp test obsidian
   "smart_sources": {
     "embed_model": {
       "adapter": "ollama",
-      "ollama": { "model": "nomic-embed-text", "base_url": "http://localhost:11434" }
+      "ollama": { "model": "nomic-embed-text", "base_url": "http://<OLLAMA_BASE_URL>" }
     }
   },
   "embedding_models": { "default_model_key": "ollama#nomic-embed-text" }
@@ -313,7 +313,7 @@ Smart Connections 同理，抽查 `.smart-env/multi/*.ajson` 里的 `vec` 是否
 
 | 卡点 | 症状 | 解法 |
 |---|---|---|
-| `ollama pull` | SSL 证书验证失败（registry.ollama.ai 被干扰） | 手动从 HuggingFace 下 GGUF → `ollama create` 导入；或配代理 `HTTPS_PROXY=http://127.0.0.1:7890` |
+| `ollama pull` | SSL 证书验证失败（registry.ollama.ai 被干扰） | 手动从 HuggingFace 下 GGUF → `ollama create` 导入；或配代理 `HTTPS_PROXY=<LOCAL_PROXY_URL>` |
 | `better-sqlite3` | `NODE_MODULE_VERSION 137 vs 147` | Node 升级后原生模块失效，`npm rebuild better-sqlite3` |
 
 第二条是 qmd 最常见的罢工原因，症状看起来像 qmd 坏了，实际上是 Node 版本变了：
@@ -369,7 +369,7 @@ qmd status | grep Vectors                        # 向量数 > 0（用了 qmd �
 ```
 
 - [ ] Obsidian 能打开 vault，`memory-root/` 出现在文件树里
-- [ ] `curl -H "Authorization: Bearer <KEY>" http://127.0.0.1:27123/vault/` 返回 200
+- [ ] `curl -H "Authorization: Bearer <KEY>" http://127.0.0.1:<OBSIDIAN_REST_HTTP_PORT>/vault/` 返回 200
 - [ ] `hermes mcp test obsidian` 通过
 - [ ] 在 Obsidian 里新建一条笔记，智能体能 `search_files` 搜到
 - [ ] 智能体写一条记忆，Obsidian 里立即可见（无需重启）

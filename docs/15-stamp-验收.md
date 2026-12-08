@@ -1,5 +1,7 @@
 # Step 11 验收报告：stamp（「谁改的」写进 frontmatter，不写文件末尾）
 
+> 本文中的人名、硬件、路径、用户名、端口、仓库名及运行数据均为示例或脱敏内容。
+
 > 前置问题：以后每篇笔记要不要在**末尾**追加「最后更新日期 / 模型 / 写入者」？
 > 答案：要记，但记在 **frontmatter**，而且只用**替换式**写入。
 
@@ -46,11 +48,11 @@ model: qwen-flash           # 只有模型参与时才写（库内已有 54 篇�
 
 ```bash
 # 单篇 / 多篇
-amk.py stamp --vault "<VAULT>" --files wiki/concepts/HNSW.md \
+amk.py stamp --vault "$HOME/Obsidian Vault" --files wiki/concepts/HNSW.md \
              --by dream-semantic --model qwen-flash
 
 # 整个目录（递归）
-amk.py stamp --vault "<VAULT>" --files wiki/concepts --by cron
+amk.py stamp --vault "$HOME/Obsidian Vault" --files wiki/concepts --by cron
 
 # 只看会改什么
 amk.py stamp ... --dry-run

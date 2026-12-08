@@ -1,5 +1,7 @@
 # Step 7 验收报告：dream 端到端
 
+> 本文中的人名、硬件、路径、用户名、端口、仓库名及运行数据均为示例或脱敏内容。
+
 日期：2026-12-08 ｜ 复跑：`cd tests/step7 && ./rebuild.sh && ./run-step7.sh`
 
 > **Step 7 验证的是机制。** 真库当前 `0 contradicted / 0 stale / 29 unverifiable` 是能力边界的结果
@@ -12,9 +14,9 @@
 
 | # | 文件 | 声称 | 证据（独立 state.db） | 判定 |
 |---|---|---|---|---|
-| 1 | `test-contradicted.md` | `freellmapi` 端口 **8080** | tool：`listening on port 3001` | contradicted / high |
-| 2 | `test-copy.md` | `tallybook` 端口 **8080** | 唯一会话用 `read_file` 读过本文全文 | unverifiable / low(抄写) |
-| 3 | `test-loop.md` | `ledgerd` 端口 **7890** | 唯一「证据」是另一篇旧笔记的副本（8080） | unverifiable / low（笔记副本已排除） |
+| 1 | `test-contradicted.md` | `freellmapi` 端口 **18080** | tool：`listening on port 13001` | contradicted / high |
+| 2 | `test-copy.md` | `tallybook` 端口 **18080** | 唯一会话用 `read_file` 读过本文全文 | unverifiable / low(抄写) |
+| 3 | `test-loop.md` | `ledgerd` 端口 **17890** | 唯一「证据」是另一篇旧笔记的副本（18080） | unverifiable / low（笔记副本已排除） |
 | 4 | `test-stale.md` | `qmd` 版本 **v2.5.0** | user（晚于 note）：`qmd version v2.5.3` | stale / medium |
 
 四条覆盖：值比对（contradicted）、新旧值判定（stale/medium）、置信度降级（low(抄写)）、
@@ -38,7 +40,7 @@ sys.argv = ["amk","dream","--vault","vault","--out","out_nocopy","--state-db","s
 
 | `is_note_copy` | p003 test-loop.md | 证据 | proposed_edit |
 |---|---|---|---|
-| **关掉** | `contradicted / high` | `role=tool`，excerpt 是 `1\|# 代理端口备份 2\| 3\|\`ledgerd\` 的端口是 8080。` | `7890` → **`8080`（错的）** |
+| **关掉** | `contradicted / high` | `role=tool`，excerpt 是 `1\|# 代理端口备份 2\| 3\|\`ledgerd\` 的端口是 18080。` | `17890` → **`18080`（错的）** |
 | **开启**（现行） | `unverifiable / low` | — | 不产出 |
 | note | | | 「扫了 4 个实体，无对立值证据（部分证据是笔记副本，已排除）」 |
 
@@ -63,7 +65,7 @@ role=`tool` 的行 `tool_name` 有值、`tool_calls` 为空，`content` 是工�
 ```
 contradicted 1 · stale 1 · unverifiable 2
 
-p001 test-contradicted.md      contradicted  high        claim=8080
+p001 test-contradicted.md      contradicted  high        claim=18080
 p002 test-copy.md              unverifiable  low(抄写)     claim=-
 p003 test-loop.md              unverifiable  low         claim=-
 p004 test-stale.md             stale         medium      claim=v2.5.0
@@ -87,10 +89,10 @@ unverifiable 时输出 `low(抄写)` 并在 note 里注明「候选会话全是�
 
 | id | 结论 | 理由 |
 |---|---|---|
-| p001 | **accept** | 证据 message #2 是 `role=tool` 的进程输出 `freellmapi server started, listening on port 3001`，与 fact 的 8080 直接矛盾。tool 输出是运行时事实，可信 → 改。 |
+| p001 | **accept** | 证据 message #2 是 `role=tool` 的进程输出 `freellmapi server started, listening on port 13001`，与 fact 的 18080 直接矛盾。tool 输出是运行时事实，可信 → 改。 |
 | p004 | **accept（不 apply）** | 证据是 user 陈述 `qmd version v2.5.3 installed successfully`，值与 fact 矛盾（v2.5.3 vs v2.5.0）但来源是用户口述、不是实测 → medium，保留待人工确认，本轮不写。 |
 | p002 | **无需审核** | unverifiable 不产出 `proposed_edit`。原因合理：唯一候选会话是读过本文全文的抄写型，它的「命中」是抄写完整度不是使用证据。 |
-| p003 | **无需审核（防护生效）** | 唯一「证据」是另一篇笔记的 read_file 副本；关掉防护会变成 `contradicted/high` 并把 7890 改成 8080（错）。现已排除，note 明示「部分证据是笔记副本，已排除」。 |
+| p003 | **无需审核（防护生效）** | 唯一「证据」是另一篇笔记的 read_file 副本；关掉防护会变成 `contradicted/high` 并把 17890 改成 18080（错）。现已排除，note 明示「部分证据是笔记副本，已排除」。 |
 
 ## 4. apply 精确性（前后 git diff）
 
@@ -103,8 +105,8 @@ $ git -C vault status --porcelain      # apply 前
 $ python ../../scripts/amk.py dream-apply <run> --only p001 --yes
 待应用 1 条：
 --- p001 agent-memory/facts/test-contradicted.md (contradicted/high)
-  - `freellmapi` 的端口是 8080。
-  + `freellmapi` 的端口是 3001。
+  - `freellmapi` 的端口是 18080。
+  + `freellmapi` 的端口是 13001。
 ✔ p001 已写入 agent-memory/facts/test-contradicted.md
 改了 1 个文件：agent-memory/facts/test-contradicted.md
 未做任何 git 操作。
@@ -112,8 +114,8 @@ $ python ../../scripts/amk.py dream-apply <run> --only p001 --yes
 $ git -C vault diff
 diff --git a/agent-memory/facts/test-contradicted.md b/agent-memory/facts/test-contradicted.md
 @@ -7,7 +7,7 @@ verified: 2026-11-01
--`freellmapi` 的端口是 8080。
-+`freellmapi` 的端口是 3001。
+-`freellmapi` 的端口是 18080。
++`freellmapi` 的端口是 13001。
 
 $ git -C vault status --porcelain      # apply 后：只有目标文件
  M agent-memory/facts/test-contradicted.md
@@ -155,7 +157,7 @@ $ python ../../scripts/amk.py lint --vault vault --layout flat
 | bug | 症状 | 修法 |
 |---|---|---|
 | `dream_safe_write` 用子串判 L1 | `.../agent-memory-kit/tests/...` 被误拦成「写 agent-memory/」 | 改成目录段相等 `any(part == "agent-memory" for part in path.parts)` |
-| 脚本主体名字被路径抢走 | `` `freellmapi` 的端口是 8080。服务目录 `<PROJECT_DIR>/freellmapi/` `` → subject = `Hermes` | `claim_subject` 只看「端口/版本」**之前**的部分 |
+| 脚本主体名字被路径抢走 | `` `freellmapi` 的端口是 18080。服务目录 `<SERVICE_DIR>/freellmapi/` `` → subject = `Hermes` | `claim_subject` 只看「端口/版本」**之前**的部分 |
 | unverifiable 不携带抄写标记 | 全抄写候选的 fact 显示 `low`，看不出是「证据不可用」还是「没扫到」 | 补 `copy_hit` → `low(抄写)` + note 注明 |
 | 抄写检测不能识别 fixture | — | 无 bug：确认 `tool_calls` 只在 `role='assistant'` 行后，fixture 与真库结构对齐即生效 |
 
@@ -176,7 +178,7 @@ Phase 3 只判：端口 / 版本
 |---|---|---|
 | 表格行无修饰词 | `\| 端口 \| 9900 \| 9900 \|` | 主语在表头，行内文本里没有 |
 | 非数值事实 | 「终端默认是 PowerShell 7」 | 需要语义理解 |
-| 路径存在性 | 「装在 `<TOOLS_DIR>\czkawka`」 | 直接 `Path.exists()` |
+| 路径存在性 | 「装在 `<TOOLS_DIR>/czkawka`」 | 直接 `Path.exists()` |
 | 命令可用性 | 「`mihomo` 在 `/usr/local/bin`」 | `which` / `Test-Path` |
 | 配置值 | 「`allow-lan` false」 | 读配置文件比对 |
 
