@@ -2355,15 +2355,24 @@ def extract_runtime_claims(body: str, note_stem: str = None):
         if c["key"] == "端口":
             port_claims.setdefault(c["line"], c)
 
-    out, seen = [], set()
+    out, seen = [], {}
 
     def add(kind, arg, text, line, expect=True, skip=None):
+        r"""同一 (kind, arg) 只探测一次，但把其它引用位置记进 also。
+
+        实测踩到：`<APP_DIR>\启动代理.bat` 在一篇 560 行的笔记里出现 2 次，
+        去重后只报首次那行 —— 人工按报告改完，第二处还是失效的。这是漏报。
+        """
         k = (kind, str(arg))
         if k in seen:
+            first = seen[k]
+            if line not in first["also"] and line != first["line"]:
+                first["also"].append(line)
             return
-        seen.add(k)
-        out.append({"kind": kind, "arg": arg, "text": text, "line": line,
-                    "expect": expect, "skip": skip})
+        item = {"kind": kind, "arg": arg, "text": text, "line": line,
+                "expect": expect, "skip": skip, "also": []}
+        seen[k] = item
+        out.append(item)
 
     for i, line in enumerate(body.split("\n"), 1):
         if _RT_SAMPLE.search(line):
@@ -2452,8 +2461,12 @@ def cmd_verify(args):
         mem_root = vault
 
     targets = []
-    for sub in ("facts", "procedures"):
+    # references/ 也在 vault 根（不是 agent-memory/ 下），单独兜一层；
+    # archive/ 与 reports/ 是历史流水，坚决不扫 —— 那里的失效路径是「当时是那样」。
+    for sub in (s.strip() for s in args.dirs.split(",") if s.strip()):
         d = mem_root / sub
+        if not d.exists():
+            d = vault / sub
         if not d.exists():
             continue
         for p in sorted(d.glob("*.md")):
@@ -2481,6 +2494,7 @@ def cmd_verify(args):
             counters[status] += 1
             rows.append({"target": rel, "kind": c["kind"], "text": c["text"],
                          "line": c["line"], "expect": c["expect"],
+                         "also": c.get("also") or [],
                          "status": status, "detail": detail})
 
     for i, r in enumerate(rows, 1):
@@ -2506,38 +2520,49 @@ def cmd_verify(args):
                 claim_txt = f"配置值应为 `{r['text'].split('=')[-1]}`"
             else:
                 claim_txt = "存在/可用/在跑" if r["expect"] else "不存在/已移除"
+            where = f"正文第 {r['line']} 行"
+            if r["also"]:
+                # 同一路径多处引用：只探测了一次，但每一处都要改，不标出来就会漏改
+                where += f"（另有 {len(r['also'])} 处引用：第 " + "、".join(str(x) for x in r["also"]) + " 行）"
             lines += [f"### {r['id']} `{r['target']}` — {_KIND_LABEL[r['kind']]}",
                       "",
-                      f"- 正文第 {r['line']} 行：`{r['text'][:RUNTIME_EXCERPT]}`",
+                      f"- {where}：`{r['text'][:RUNTIME_EXCERPT]}`",
                       f"- 实测：{r['detail']}",
                       f"- 声称：{claim_txt}",
                       ""]
+
+    def _line_cell(r):
+        s = str(r["line"])
+        if r["also"]:
+            s += f" +{len(r['also'])}"
+        return s
 
     nolisten = [r for r in rows if r["status"] == "no_listen"]
     if nolisten:
         lines += ["## ⚠ 声称在跑但没有监听（可能只是没启动）", "",
                   "| id | 目标 | 行 | 声明 | 实测 |", "|---|---|---|---|---|"]
         for r in nolisten:
-            lines.append(f"| {r['id']} | `{r['target']}` | {r['line']} | "
+            lines.append(f"| {r['id']} | `{r['target']}` | {_line_cell(r)} | "
                          f"`{_short(r['text'])}` | {r['detail']} |")
         lines.append("")
 
     skpd = [r for r in rows if r["status"] == "skipped"]
     if skpd:
         lines += ["## ⏭ 跳过（无法判定）", "",
-                  "| id | 目标 | 类型 | 声明 | 原因 |", "|---|---|---|---|---|"]
+                  "| id | 目标 | 行 | 类型 | 声明 | 原因 |", "|---|---|---|---|---|---|"]
         for r in skpd:
-            lines.append(f"| {r['id']} | `{r['target']}` | {_KIND_LABEL[r['kind']]} | "
-                         f"`{_short(r['text'], 50)}` | {r['detail']} |")
+            lines.append(f"| {r['id']} | `{r['target']}` | {_line_cell(r)} | "
+                         f"{_KIND_LABEL[r['kind']]} | `{_short(r['text'], 50)}` | {r['detail']} |")
         lines.append("")
 
     passed = [r for r in rows if r["status"] == "passed"]
     if passed:
         lines += ["## ✅ 实测通过（不刷新 verified）", "",
                   "> 通过只说明「这一条今天对」，不证明这篇笔记的其他部分对 —— 所以不动 frontmatter。", "",
-                  "| id | 目标 | 类型 | 声明 | 实测 |", "|---|---|---|---|---|"]
+                  "| id | 目标 | 行 | 类型 | 声明 | 实测 |", "|---|---|---|---|---|---|"]
         for r in passed:
-            lines.append(f"| {r['id']} | `{r['target']}` | {_KIND_LABEL[r['kind']]} | "
+            lines.append(f"| {r['id']} | `{r['target']}` | {_line_cell(r)} | "
+                         f"{_KIND_LABEL[r['kind']]} | "
                          f"`{_short(r['text'], 60)}` | {_short(r['detail'], 70)} |")
         lines.append("")
 
@@ -2665,6 +2690,9 @@ def build_parser():
     sp = sub.add_parser("verify", help="C 方案：实测本机状态（路径/命令/端口/配置）→ runtime-<date>.md")
     add_vault(sp)
     sp.add_argument("--out", default=DREAM_DEFAULT_OUT, help=f"报告输出根目录（默认 {DREAM_DEFAULT_OUT}）")
+    sp.add_argument("--dirs", default="facts,procedures,references",
+                    help="要扫的子目录，逗号分隔（默认 facts,procedures,references；"
+                         "references 在 vault 根，自动兜底查找）")
     sp.add_argument("--only", help="只处理文件名含该子串的笔记")
     sp.add_argument("--dry-run", action="store_true", help="只打印报告，不写文件")
     sp.set_defaults(func=cmd_verify)

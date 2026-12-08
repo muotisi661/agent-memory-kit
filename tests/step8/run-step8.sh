@@ -76,7 +76,9 @@ checks = [
     ("通过", "real/tool.txt"),
     ("通过", "18777"),
     ("通过", "allow-lan"),
-    ("通过", "git"),
+    ("通过", "git"),          # 同路径两处引用（去重后仍 1 条，但要标出副本）
+    ("不一致", "另有 1 处引用"),
+    ("不一致", "第 6 行"),
 ]
 for section, needle in checks:
     hit = in_sec(section, needle)

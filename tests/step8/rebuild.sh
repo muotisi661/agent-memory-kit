@@ -30,6 +30,7 @@ FM = "---\ntags:\n  - test\ndate: 2026-12-08\nverified: 2026-12-08\n---\n\n"
 
 - 主工具装在 `{B}/real/tool.txt`，是入口。
 - 旧工具在 `{B}/gone/tool.txt`，还没删。
+- 备用入口也指向 `{B}/gone/tool.txt`（同一路径的第二处引用，测去重漏报）。
 - 缓存目录 `{B}/stale-tool` 已被删除。
 - 云主机上的 mihomo 在 `/usr/local/bin/mihomo`。
 - 示例路径 `D:\\example\\demo` 不参与探测。
