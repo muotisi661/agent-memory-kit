@@ -172,11 +172,18 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 | `amk.py stamp --vault PATH --files X --by WHO [--model M]` | 把 `updated`/`updated_by`/`model` 写进 frontmatter（替换式，绝不追加；`dream-apply` 会自动调用） |
 
 ```bash
-# 典型的维护节奏
-amk.py lint --vault "$VAULT"          # 每周
-amk.py promote --vault "$VAULT"       # L0 到 85% 时
+# 每周（或交给 cron；实测 dream 0.4s · verify 0.4s · dream-semantic 23s）
+amk.py lint --vault "$VAULT"                    # 结构体检（AUTO 统计块过期也会报）
+amk.py dream --vault "$VAULT" --lookback 30d    # 会话证据 → 提案
+amk.py verify --vault "$VAULT"                  # 本机路径/端口/命令此刻成不成立
+amk.py dream-semantic --vault "$VAULT"          # 断链补缺口 + 目录索引
+amk.py dream-apply <run-dir> --yes              # 逐条看 reason 再应用（唯一写 L1 的路径）
+amk.py refresh-index --vault "$VAULT" --write   # README/index 的统计数字现算回写
+
+# 按需
+amk.py promote --vault "$VAULT"                 # L0 到 85% 时
 amk.py boot --vault "$VAULT" --query "上次那个部署脚本放哪了"
-amk.py verify --vault "$VAULT"        # 想确认「笔记里写的路径/端口现在还在不在」
+amk.py stamp --vault "$VAULT" --files X --by agent   # 手工改过文件后补 updated/updated_by/model
 ```
 
 ### dream / verify / dream-semantic 的分工
@@ -199,6 +206,9 @@ amk.py verify --vault "$VAULT"        # 想确认「笔记里写的路径/端口
 - **候选由代码给，答案必须落回候选**：模型只能从 `sem_candidates()` 算出的清单里挑，挑不回去就是 keep。
 - **新页默认是「提取式落点页」**：正文全是代码从库里摘的原句，模型只负责判断「该建哪页」。
   `--llm-page` 才让模型整篇写，且要过五道校验（frontmatter 非空 / tags 全小写 / 有 H1 / 回链都在库里 / 不自链接）。
+- **落点页不能自我增殖**：`auto-stub` 页不计入断链引用数（`min_hits` 只按正常笔记算），也不当摘录素材。
+  否则摘录里的链接会把目标反复抬过门槛 —— 新建页喂出更多新建页。实测 9 个落点页当前贡献 0 条引用，
+  这条是堵未来风险的保险。
 
 `promote` 的安全设计：
 
@@ -208,6 +218,15 @@ amk.py verify --vault "$VAULT"        # 想确认「笔记里写的路径/端口
 - 下沉前自动记录 `changelog.md`
 
 ---
+
+## 最近变更
+
+**2026-12-08**
+
+- `dream-semantic`：语义层 dreaming —— 断链补缺口（改链 / 建提取式落点页）+ 目录索引。模型只做判断，正文全是库内原文摘录。
+- `refresh-index`：README/index/各目录 README 的统计数字改为 `<!-- AUTO:STATS -->` 块现算。此前 README 停在 2026-11-07，概念页 30→45、合计 273→364 全是错的，没有任何提醒。
+- `stamp`：`updated` / `updated_by` / `model` 写进 frontmatter（**不写文件末尾**），`dream-apply` 落盘后自动盖章。检索上和末尾写法等价（实测 top1 65%→65%、81%→82%），但可被属性面板筛选、能被脚本精确读写。
+- 落点页防自我增殖：`auto-stub` 页不计入断链引用数、不当摘录素材。
 
 ## 这套方法解决过的真实问题
 
@@ -251,7 +270,8 @@ amk.py verify --vault "$VAULT"        # 想确认「笔记里写的路径/端口
 ## 目录
 
 ```
-docs/       方法论：架构、写入协议、升降级、启动协议、维护、反模式、接入、迁移、Obsidian 分支、死路账本
+docs/       方法论 01-10（架构/写入/升降级/启动/维护/反模式/接入/迁移/Obsidian/Dead Ends）
+             + 各步验收 11-15（dream、verify、dream-semantic、refresh-index、stamp）
 scripts/    amk.py 单文件 CLI
 adapters/   Hermes desktop 接入片段：SOUL 协议、cron 提示词、L0 示例
 examples/   脱敏样例 vault，可直接 lint 跑通；patches/ 下有认知墓碑（Dead Ends）参考补丁

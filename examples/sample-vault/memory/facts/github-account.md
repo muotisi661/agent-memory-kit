@@ -4,6 +4,8 @@ tags:
   - config
 date: 2026-09-15
 verified: 2026-10-14
+updated: 2026-12-08
+updated_by: agent
 ---
 
 # GitHub 账号与仓库

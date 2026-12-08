@@ -2,7 +2,7 @@
 
 记忆系统不是装好就不管的。它会自然腐化：文件重复、引用失效、标签混乱、索引过期。靠人记得去整理是不现实的 —— 必须交给定时任务。
 
-## 四个定时任务（抽象版）
+## 五个定时任务（抽象版）
 
 不需要照抄频率，需要照抄**职责划分**。
 
@@ -81,8 +81,12 @@
 
 ```bash
 python scripts/amk.py lint --vault ~/my-vault --fix
+python scripts/amk.py refresh-index --vault ~/my-vault --write   # README/index 的统计数字现算回写
 qmd update && qmd embed && qmd cleanup   # 可能几分钟,放后台
 ```
+
+`refresh-index` 不能省：README / index 里手写的「目录有 N 篇」必然过期（实测一个月后概念页 30→45、
+合计 273→364 全错），脚本现算才有意义；`lint` 会报 `AUTO 统计块与实测不符`。
 
 **第三步 `cleanup` 不能省**：改过内容的文件会留下旧 chunk 的孤儿向量（实测一次日常维护、43 个文档变动
 就产生 117 个孤儿），而 sqlite-vec 的向量检索**不 JOIN 文档表**（JOIN 会挂死），先取 `k*3` 候选再回查文档 ——
@@ -92,6 +96,22 @@ qmd update && qmd embed && qmd cleanup   # 可能几分钟,放后台
 （一次实测：366 → embed 后 505 → cleanup 后 **388**，索引 14 MB）。
 
 输出报告到 `archive/reports/lint-YYYY-MM-DD.md`，只保留最近 8 份。
+
+### 任务 E · dreaming 提案（每周一次，只出提案）
+
+**职责**：跑三套 dreaming（`dream` / `verify` / `dream-semantic`），产出待审提案，**不 apply**。
+
+```bash
+python scripts/amk.py dream --vault "$VAULT" --lookback 30d
+python scripts/amk.py verify --vault "$VAULT"
+python scripts/amk.py dream-semantic --vault "$VAULT" --task both --allow-create --min-hits 3
+# 人工逐条看 reason 之后才：dream-apply <run-dir> --yes
+```
+
+实测耗时：0.4s / 0.4s / 23s。完整提示词见 `adapters/hermes/cron-prompts.md` 任务 E。
+
+**为什么单独一条任务**：它的产物不是「结论」而是「证据 + 建议」，必须人工过一遍才能进 L1；
+跟只读体检合并会让提示词里混进写权限，也会诱导 agent 顺手 apply。
 
 ## 审计：脚本粗筛 + AI 判真假
 
@@ -126,6 +146,7 @@ qmd update && qmd embed && qmd cleanup   # 可能几分钟,放后台
 - [ ] **changelog 还在写吗** — 断更说明整理任务没把"记录"当收尾步骤
 - [ ] **有没有应该上升的** — 这一个月里被反复问过 3 次以上的，该进 L0 了
 - [ ] **索引是活的吗** — 抽一个文件验证向量非空
+- [ ] **统计数字是脚本算的吗** — `README`/`index` 里的篇数必须来自 `refresh-index`，手写的一律视为脏数据
 - [ ] **git 有备份吗** — vault 是否在 git 或者自动同步里
 
 ## 版本控制

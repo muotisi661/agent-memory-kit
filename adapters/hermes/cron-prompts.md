@@ -1,4 +1,4 @@
-# Hermes cron 提示词模板（4 个维护任务）
+# Hermes cron 提示词模板（5 个维护任务）
 
 每个任务只干一件事，权限尽量单向（只读或只写）。**双向权限的任务最容易搞坏记忆库。**
 
@@ -127,6 +127,51 @@ hermes cron add --name "记忆同步" --cron "15 */2 * * *" --prompt "<见下>"
    - >90% → "紧急：下次交互式会话优先执行 amk.py promote"
 4. 不要尝试自己执行迁移（无人监督环境下改记忆风险太高）
 ```
+
+---
+
+## 任务 E · dreaming 提案（只写提案，绝不 apply）
+
+频率：`0 4 * * 1`（每周一 04:00；避开其它任务的时间点）
+
+实测耗时：`dream` 0.4s · `verify` 0.4s（真库 86 条声明）· `dream-semantic` 23s（11 次模型调用）。
+
+```markdown
+任务：为本地记忆系统生成 dreaming 提案（产物只进 dream-output/，绝不 apply、绝不改 L1）。
+
+工作目录 $KIT；知识库 $VAULT。
+
+### 1. 实体纠错提案（dream）
+timeout 600 python scripts/amk.py dream --vault "$VAULT" --lookback 30d 2>&1 | tail -20
+- 默认已排除最近 24h 会话与 cron/subagent 来源，不要加 --all。
+- 非 0 退出时记下错误尾部，继续下一步。
+
+### 2. 本机状态实测（verify）
+timeout 900 python scripts/amk.py verify --vault "$VAULT" 2>&1 | tail -15
+- 逐条实测笔记里的路径/命令/端口/配置声明，单条 5s 超时。
+
+### 3. 语义层提案（dream-semantic）
+timeout 600 python scripts/amk.py dream-semantic --vault "$VAULT" --task both \
+  --allow-create --min-create-hits 3 --min-hits 3 --max-targets 10 --max-wiki-files 45 2>&1 | tail -20
+- 依赖本地 OpenAI 兼容网关。连不上就写「网关未启动，语义层跳过」，不要反复重试。
+
+### 4. 汇总（用 python 读 manifest.json 统计，不要凭输出里的话自己数）
+- ls -1t "$DREAM_OUT" | head -5，找出今天日期开头的 run 目录
+- 对每个 manifest.json：统计 items 的 action/verdict 分布
+
+### 禁止
+- 不执行 dream-apply，不写、不删、不移动任何 L1 文件，不 git commit，不跑 qmd update/embed。
+
+### 最终回复（<400 字符）
+- 每套一行：`dream: N 条提案`、`verify: N 条与实测不符`、`dream-semantic: edit X · create Y · keep Z`
+- 有提案时附待审目录与命令：`amk.py dream-apply <run-dir> --yes`
+- 某步失败写「X 失败：<一行原因>」，不要假装成功
+- 三套全零提案且无失败 → 只回 `[SILENT]`（Hermes 的静默控制符，不推送）
+```
+
+**为什么和任务 B（记忆体检）分开**：体检只读 `agent-memory/` 的 frontmatter 与断链，是「结构完整性」；
+dreaming 走的是三种证据（历史会话 / 本机实测 / 语义互链），产物必须人工过一遍才能入 L1。
+合在一起会让「只读体检」拿到写权限，也会让「提案」被当成「结论」。
 
 ---
 
