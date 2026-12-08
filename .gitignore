@@ -29,3 +29,6 @@ tests/step8/out*/
 tests/step8/real/
 tests/step8/stale-tool/
 tests/step8/cfg/
+# Step 9 fixture 生成物（同上）
+tests/step9/vault/
+tests/step9/out*/

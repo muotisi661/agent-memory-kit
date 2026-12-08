@@ -2068,20 +2068,41 @@ def cmd_dream_apply(args):
         print(f"manifest 不存在：{mpath}")
         return 2
     manifest = json.loads(read_text(mpath))
-    vault = Path(manifest["vault"])
+    vault = Path(manifest["vault"]).resolve()
     items = manifest["items"]
     if args.only:
         want = {s.strip() for s in args.only.split(",") if s.strip()}
         items = [it for it in items if it["id"] in want]
 
-    todo = [it for it in items if it["status"] == "pending" and it.get("proposed_edit")]
+    todo = [it for it in items if it["status"] == "pending"
+            and (it.get("proposed_edit") or it.get("create_file"))]
     if not todo:
-        print(f"没有 pending 且带 proposed_edit 的条目（{len(items)} 条已筛）")
+        print(f"没有 pending 且带 proposed_edit/create_file 的条目（{len(items)} 条已筛）")
         return 0
 
-    # 第一轮：全部校验 sha256，任何一个不匹配就整体拒绝
+    # 第一轮：全部校验，任何一条不匹配就整体拒绝。
+    # edit  → 目标必须存在且 sha256 与提案时一致
+    # create → 路径必须在 vault 内、必须是 .md；已存在则要求 overwrite + sha 一致
     bad = []
     for it in todo:
+        cf = it.get("create_file")
+        if cf:
+            rel = str(cf.get("path") or "")
+            if not rel.endswith(".md"):
+                bad.append((it, f"create 路径不是 .md：{rel!r}"))
+                continue
+            p = (vault / rel).resolve()
+            try:
+                p.relative_to(vault)
+            except ValueError:
+                bad.append((it, f"路径越出 vault：{rel}"))
+                continue
+            if p.exists():
+                if not cf.get("overwrite"):
+                    bad.append((it, "目标已存在（提案未标记 overwrite）"))
+                elif cf.get("sha") and sha256_file(p) != cf["sha"]:
+                    bad.append((it, "目标在提案后被修改（sha256 不匹配）"))
+            continue
         target = vault / it["target"]
         if not target.exists():
             bad.append((it, "目标文件不存在"))
@@ -2090,22 +2111,42 @@ def cmd_dream_apply(args):
         if cur_sha != it["sha"]:
             bad.append((it, f"sha256 不匹配：磁盘 {cur_sha[:12]}… vs 提案 {it['sha'][:12]}…"))
     if bad:
-        print("❌ 拒绝写入（目标文件在提案后被修改过）：")
+        print("❌ 拒绝写入（先修复下列条目）：")
         for it, why in bad:
-            print(f"   {it['id']} {it['target']} — {why}")
+            print(f"   {it['id']} {it.get('target') or it.get('create_file', {}).get('path')} — {why}")
         return 1
 
     print(f"{'[dry-run] ' if not args.yes else ''}待应用 {len(todo)} 条：\n")
     for it in todo:
-        print(f"--- {it['id']} {it['target']} ({it['verdict']}/{it['confidence']})")
-        print(f"  - {it['proposed_edit']['old']}")
-        print(f"  + {it['proposed_edit']['new']}")
+        cf = it.get("create_file")
+        if cf:
+            print(f"--- {it['id']} {'覆盖' if cf.get('overwrite') else '新建'} {cf['path']}"
+                  f"（{len(cf['content'])} 字 / {it.get('confidence')}）")
+            print(f"    理由：{it.get('reason', '')}")
+        else:
+            print(f"--- {it['id']} {it['target']} "
+                  f"({it.get('verdict') or it.get('action')}/{it.get('confidence')})")
+            print(f"  - {it['proposed_edit']['old']}")
+            print(f"  + {it['proposed_edit']['new']}")
     if not args.yes:
         print("\n[dry-run] 未写入任何文件。加 --yes 才会真正写入。")
         return 0
 
     changed = []
     for it in todo:
+        cf = it.get("create_file")
+        # 这一段是全项目唯一允许写 agent-memory/ 的代码路径（人工 --yes 触发），仍走原子替换
+        if cf:
+            p = (vault / cf["path"]).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
+            tmp.write_text(cf["content"], encoding="utf-8")
+            os.replace(tmp, p)
+            it["status"] = "applied"
+            it["applied_at"] = datetime.now().isoformat(timespec="seconds")
+            changed.append(cf["path"])
+            print(f"✔ {it['id']} 已写入 {cf['path']}（{len(cf['content'])} 字）")
+            continue
         target = vault / it["target"]
         text = read_text(target)
         old, new = it["proposed_edit"]["old"], it["proposed_edit"]["new"]
@@ -2113,7 +2154,6 @@ def cmd_dream_apply(args):
             print(f"⚠ {it['id']} 目标行已不存在，跳过：{it['target']}")
             it["status"] = "stale-evidence"
             continue
-        # 这里是全项目唯一允许写 agent-memory/ 的代码路径（人工 --yes 触发），仍走原子替换
         tmp = target.with_suffix(target.suffix + f".{os.getpid()}.tmp")
         tmp.write_text(text.replace(old, new, 1), encoding="utf-8")
         os.replace(tmp, target)
@@ -2189,6 +2229,623 @@ def cmd_dream_status(args):
         print("\n🔓 无 .dream-lock（没有 dream 在运行）")
     _print_runtime_summary(out_root)
     return 0
+
+
+# ---------------------------------------------------------------- dream-semantic（语义层）
+#
+# 与 dream / verify 的三分工：
+#   dream           = 读历史会话（state.db，离线）找「对立值」——数值型
+#   verify          = 跑本机探针判断「此刻是否成立」——路径/命令/端口/配置
+#   dream-semantic  = 读笔记互链与正文 → LLM 判断「缺口该补哪、wiki 该长什么样」——语义型
+#
+# 对应 Anthropic「components of agent memory」里 dreaming 的后两种用法：
+#   (5) 补缺口：把指向缺失页的链接改指已有页，或补建页面
+#   (2) 建记忆表示：为目录生成 wiki 索引（每篇一句摘要 + 分组）
+#
+# 四条不可破：
+#   1. LLM 只当判断题助手：候选清单由代码给，答案必须落回清单（防幻觉路径）。
+#   2. 语义产物一律只写 dream-output/；写入 L1 仍只有 dream-apply --yes 一条路。
+#   3. 每次调用有超时、重试、总调用预算；单篇结果有长度上限。
+#   4. 宁可不改也不许错配：置信度低于阈值、候选为空、内容校验不过 → keep。
+
+SEM_SKIP_DIRS = {"对话记录", "reports", "archive", "templates", "scripts",
+                 "dream-output", "node_modules"}
+SEM_LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(\|[^\]]*)?\]\]")
+SEM_IMG_SUFFIX = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf"}
+SEM_MIN_CONF = 0.75
+SEM_TITLE_MAX = 80
+SEM_CREATE_MAX = 6000
+SEM_CREATE_MIN = 300
+
+SEM_SYS_GAP = (
+    "你是 Obsidian 知识库的整理助手。给你一个断链 [[X]]、它的引用上下文，"
+    "以及库内真实存在的候选笔记。判断该链接应该：link 到某个候选 / create 新页 / keep 原样。\n"
+    "规则：\n"
+    "1. 只有候选与链接名指同一个事物时才 link；近义但不同主题（如 Docker vs 沙箱）不许 link。\n"
+    "   若候选正是「引用这个链接的那篇笔记」本身（自链接），不要 link，选 keep。\n"
+    "   名称只局部重合（例如都含 Codex）不等于同一实体：类型/目录不同就 keep。\n"
+    "2. 候选为空或都不合适时：若它是通用概念（可作为独立知识页）选 create，否则 keep。\n"
+    "3. 只输出 JSON，不要解释。格式："
+    '{"action":"link|create|keep","target":"<候选序号/路径/stem，keep 时留空>",'
+    '"confidence":0.0,"reason":"不超过30字"}'
+)
+
+SEM_SYS_PAGE = (
+    "你在为 Obsidian 知识库补一个缺失的概念页。这个库是个人 agent 的长期记忆，"
+    "读者是未来的 agent 与本人。只根据给定的库内摘录写，不确定的内容不要编造；"
+    "不要写「待补充」「TODO」这类空壳。\n"
+    "输出 JSON：{\"content\":\"<整篇 markdown>\"}。硬性要求：\n"
+    "- 以 YAML frontmatter 开头，必须含非空 tags（块数组，**全英文小写、无空格**）与 date\n"
+    "- frontmatter 之后必须有一级标题 `# 标题`\n"
+    "- 正文 300-800 字，有 2-4 个小节\n"
+    "- 所有 [[链接]] **只能**用给定清单里出现过的名字；清单外的名字一个都不许写\n"
+    "- 不要链接到自己"
+)
+
+SEM_SYS_WIKI = (
+    "你在为一个 Obsidian 目录生成索引页（wiki 表示）。只做归纳，不发明内容。\n"
+    "输出 JSON：{\"intro\":\"目录定位，60字内\","
+    "\"groups\":[{\"name\":\"分组名\",\"items\":[{\"path\":\"目录内相对路径\",\"desc\":\"一句话，60字内\"}]}]}。\n"
+    "每个给定文件必须出现在且只出现在一个分组里；分组数 2-6。"
+)
+
+
+def sem_norm(s: str) -> str:
+    """链接名/文件名的归一化：全半角、大小写、空白、标点差异都不算差异。"""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", s).lower()
+    return re.sub(r"[\s\-_（）()【】\[\]·,.，。:：\"'’“”/\\]+", "", s)
+
+
+def sem_index(vault: Path, skip_dirs):
+    """库内全部笔记（用于判存在与抽候选）。skip 按目录段判断，不看子串。"""
+    notes = []
+    for p in sorted(vault.rglob("*.md")):
+        rel = p.relative_to(vault)
+        if any(part in skip_dirs or part.startswith(".") for part in rel.parts):
+            continue
+        notes.append({"rel": rel.as_posix(), "stem": p.stem,
+                      "norm": sem_norm(p.stem), "path": p})
+    return notes
+
+
+def sem_broken_links(notes, min_hits: int = 1):
+    """扫全部笔记的 [[链接]]，返回 {目标: {count, refs[(file,line,raw,alias,ctx)]}}。
+
+    判定「存在」用三种口径：路径式（去掉 .md）、同名文件、vault 内真实文件。
+    代码块（``` 围栏）内的链接不算 —— 那里多半是语法示例（实测 8 处「模板残留」全是这类）。
+    """
+    rel_set = {n["rel"][:-3] for n in notes}
+    stem_set = {n["stem"] for n in notes}
+    broken = {}
+    for n in notes:
+        lines = read_text(n["path"]).splitlines()
+        in_fence = False
+        for i, line in enumerate(lines, 1):
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for m in SEM_LINK_RE.finditer(line):
+                tgt = m.group(1).strip()
+                if not tgt or Path(tgt).suffix.lower() in SEM_IMG_SUFFIX:
+                    continue
+                if tgt in rel_set or tgt.split("/")[-1] in stem_set:
+                    continue
+                d = broken.setdefault(tgt, {"count": 0, "refs": []})
+                d["count"] += 1
+                if len(d["refs"]) < 8:
+                    d["refs"].append({"file": n["rel"], "line": i,
+                                      "raw": m.group(0),
+                                      "alias": (m.group(2) or "").lstrip("|"),
+                                      "ctx": line.strip()[:160]})
+    if min_hits > 1:
+        broken = {k: v for k, v in broken.items() if v["count"] >= min_hits}
+    return broken
+
+
+def sem_candidates(target: str, notes, k: int = 8):
+    """给断链目标找候选：归一化相似度 + 包含关系。只从真实笔记里取，绝不凭空生成。
+
+    阈值 0.7 且**去掉数字后再比一次**：`2026-06-20 Codex 对话汇总` 与 `2026-06-30`
+    靠日期数字就能凑到 0.7 的序列相似度，实测会把汇总页改链到某天的日志。
+    只靠数字撞上的相似度一律不算。
+    """
+    import difflib
+    tn = sem_norm(target)
+    tt = re.sub(r"\d", "", tn)
+    scored = []
+    for n in notes:
+        s = difflib.SequenceMatcher(None, tn, n["norm"]).ratio()
+        if tn and n["norm"] and (tn in n["norm"] or n["norm"] in tn):
+            s = max(s, 0.85)
+        if s < 0.7:
+            continue
+        nn = re.sub(r"\d", "", n["norm"])
+        base = difflib.SequenceMatcher(None, tt, nn).ratio() if (tt or nn) else 0.0
+        if base < 0.6 and not (tt and nn and (tt in nn or nn in tt)):
+            continue                             # 语义主体不像，只是数字像
+        scored.append((s, n["rel"][:-3]))        # 去 .md：候选与 [[链接]] 同名可比
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [rel for _, rel in scored[:k]]
+
+
+def sem_llm_config(args):
+    """网关地址与 key：参数 > 环境变量 > Hermes config.yaml。返回的 key 永不打印。"""
+    base = getattr(args, "api_base", None) or os.environ.get("FREELMAPI_BASE_URL")
+    key = os.environ.get("FREELMAPI_KEY")
+    if not base or not key:
+        cfg = default_config_path()
+        txt = read_text(cfg) if cfg.exists() else ""
+        if not base:
+            m = re.search(r"base_url:\s*[\"']?(http://[^\s\"']*3001[^\s\"']*)", txt)
+            base = m.group(1) if m else "http://127.0.0.1:3001/v1"
+        if not key:
+            m = re.search(r"api_key:\s*[\"']?(freellmapi-[0-9a-f]+)", txt)
+            key = m.group(1) if m else ""
+    base = base.rstrip("/")
+    if not base.endswith("/v1"):
+        base += "/v1"
+    return base, key
+
+
+def sem_parse_json(text: str):
+    """从模型输出里取 JSON：容忍 ```json 围栏与前后废话。"""
+    t = text.strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.S)
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        raise ValueError("输出里没有 JSON 对象")
+    # strict=False：模型偶尔在 JSON 字符串里塞裸换行，标准解析器会报 Invalid control character
+    return json.loads(t[i:j + 1], strict=False)
+
+
+def sem_llm_json(base: str, key: str, model: str, system: str, user: str,
+                 timeout: int = 90, retries: int = 3, max_tokens: int = 1500):
+    """一次 JSON 模式调用。零第三方依赖：urllib。失败重试后抛出，调用方降级为 keep。"""
+    import time
+    import urllib.request
+    payload = {"model": model,
+               "messages": [{"role": "system", "content": system},
+                            {"role": "user", "content": user}],
+               "temperature": 0, "max_tokens": max_tokens,
+               "response_format": {"type": "json_object"}}
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(base + "/chat/completions", data=data,
+                                         headers={"Authorization": "Bearer " + key,
+                                                  "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = json.loads(r.read().decode("utf-8"))
+            content = (body.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            return sem_parse_json(content)
+        except Exception as e:      # 429 / 超时 / JSON 坏 → 退避重试
+            last = e
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"LLM 调用失败（{model}）：{last}")
+
+
+def sem_linkable(target: str, stem: str) -> bool:
+    """改链的硬闸门：只有「归一化完全相同」或「一方是另一方的前缀/后缀」才允许。
+
+    语义上的「同一主题」不能交给弱模型拍板：实测它两次把不同类型的页面改成链接 ——
+    `[[2026-06-20 Codex 对话汇总]]` → `[[Codex]]`（CLI 参考页），`[[Docker]]` → `[[Docker实践]]`。
+    先试过「前后缀 + 长度比」的规则，仍放行「Codex 是 Codex 对话汇总 的前缀」这种所属关系，
+    于是收窄到**只做归一化同名**（AI编程 → AI 编程）。同名之外的缺口交给 create 落点页：
+    落点页反向列出所有提到它的笔记，比硬猜一个目标安全得多。
+    """
+    a, b = sem_norm(target), sem_norm(stem)
+    return bool(a) and a == b
+
+
+def sem_resolve_choice(choice: str, cands):
+    """把模型给的 target（序号 / 路径 / stem / 链接名）落回候选清单。落不回去返回 None。"""
+    if not choice:
+        return None
+    c = str(choice).strip().strip("[]<>")
+    if c.isdigit():
+        i = int(c)
+        return cands[i - 1] if 1 <= i <= len(cands) else None
+    if c in cands:
+        return c
+    base = c.split("/")[-1]
+    if base.endswith(".md"):
+        base = base[:-3]
+    # 先按链接名（不带目录）精确匹配，再按归一化匹配
+    for rel in cands:
+        if rel.split("/")[-1] == base:
+            return rel
+    cn = sem_norm(base)
+    for rel in cands:
+        if sem_norm(rel.split("/")[-1]) == cn:
+            return rel
+    return None
+
+
+def sem_page_content(base, key, model, target, ctx_lines, related, stems):
+    """为缺失页生成内容；返回 (content, why)。校验不过返回 (None, 原因)。"""
+    ctx = "\n".join(f"- {c}" for c in ctx_lines[:8]) or "（无上下文）"
+    rel_list = "\n".join(f"- {r}" for r in related[:10]) or "（无）"
+    base_user = (f"缺失页标题：{target}\n\n库内出现它的上下文摘录：\n{ctx}\n\n"
+                 f"可引用的已有笔记（只能从这里选 [[链接]]）：\n{rel_list}\n\n"
+                 f"今天是 {date.today().isoformat()}。")
+    why = "未尝试"
+    # 校验不过就带着「哪里不合规」再生成一次：只重试一次，避免把预算烧在不肯改的模型上
+    for attempt in range(2):
+        user = base_user if attempt == 0 else (
+            base_user + f"\n\n上一次输出被校验拒掉了：{why}\n"
+                       "请严格按硬性要求重写整篇，尤其是 frontmatter 与链接必须逐项合规。")
+        try:
+            out = sem_llm_json(base, key, model, SEM_SYS_PAGE, user, max_tokens=2000)
+        except Exception as e:
+            return None, f"生成失败：{e}", attempt + 1
+        content = (out.get("content") or "").strip()
+        why = sem_validate_page(content, target, stems)
+        if not why:
+            return content, "ok", attempt + 1
+    return None, why, 2
+
+
+def sem_validate_page(content: str, own_title: str, stems):
+    """新页内容硬校验。任何一条不过就不提案 —— 自动灌进库的空壳页比缺页更糟。
+
+    只靠 prompt 自律不够：实测同一条提示词下，模型会给出空的 `---\n---` frontmatter、
+    大写 + 含空格的 tags、以及清单外的自造链接。这些一律在代码里拒掉。
+    """
+    if len(content) < SEM_CREATE_MIN:
+        return f"内容过短（{len(content)} 字）"
+    if len(content) > SEM_CREATE_MAX:
+        return f"内容过长（{len(content)} 字）"
+    m = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n", content, re.S)
+    if not m or not m.group(1).strip():
+        return "缺 frontmatter（或为空块）"
+    fm = m.group(1)
+    if not re.search(r"^tags\s*:", fm, re.M):
+        return "frontmatter 缺 tags"
+    if not re.search(r"^date\s*:", fm, re.M):
+        return "frontmatter 缺 date"
+    mt = re.search(r"^tags\s*:\s*(.*(?:\n[ \t]+-.*)*)", fm, re.M)
+    # 词首必须是字母/数字：块数组的「- 」前缀不能被当成 tag（实测抽到 "-" 直接误杀）
+    toks = re.findall(r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9_\-\u4e00-\u9fff]*",
+                      mt.group(1) if mt else "")
+    if not toks:
+        return "tags 为空"
+    bad = [t for t in toks if not re.fullmatch(r"[a-z0-9][a-z0-9_\-]*", t)]
+    if bad:
+        return f"tags 不合规（须全英文小写无空格）：{bad[:3]}"
+    body = content[m.end():]
+    if not re.search(r"(?m)^#\s+\S", body):
+        return "正文缺一级标题"
+    links = [x.strip() for x in re.findall(r"\[\[([^\]|#]+)", body)]
+    if len(links) < 2:
+        return "合法回链少于 2 个"
+    stem_set = set(stems)
+    unknown = [x for x in links if x.split("/")[-1] not in stem_set]
+    if unknown:
+        return f"链接指向不存在的笔记：{unknown[:3]}"
+    if any(sem_norm(x.split("/")[-1]) == sem_norm(own_title) for x in links):
+        return "链接到自己"
+    if "待补充" in content or "TODO" in content.upper():
+        return "内容含空壳标记"
+    return None
+
+
+SEM_META_STEMS = {"changelog", "log", "index", "_index", "readme", "readme.md"}
+
+
+def sem_collect_mentions(notes, target: str, limit: int = 6):
+    """在库内找「提到 target」的原文行。代码抽取、不经模型 —— 摘录天然无幻觉。
+
+    只挑有信息量的行：跳过 changelog/log/index 这类流水与索引文件，
+    跳过「> 关联：[[a]] | [[b]] | [[c]]」式导航行（它只是指向，不解释概念）。
+    实测不加这两条时，Docker 页 5 条摘录里 2 条是删除容器的日志、HNSW 页 2 条是索引行。
+    """
+    hits, tn = [], sem_norm(target)
+    for n in notes:
+        if sem_norm(n["stem"]) == tn or n["stem"].lower() in SEM_META_STEMS:
+            continue                       # 不摘自己（它还不存在），也不摘流水/索引
+        for i, line in enumerate(read_text(n["path"]).splitlines(), 1):
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith("```") or s.startswith("|"):
+                continue
+            if s.startswith(">") and s.count("[[") >= 2:
+                continue                   # 导航行
+            if s.count("[[") >= 3:
+                continue                   # 一行塞三个链接的多半是索引/关联栏
+            if target in s and 8 <= len(s):
+                own = [x.strip() for x in re.findall(r"\[\[([^\]|#]+)", s)]
+                if own and len(s) < 25 and all(sem_norm(x.split("/")[-1]) == tn for x in own):
+                    continue               # 「- [[Docker]] - 容器技术」这类短残行；长句里的自链有信息量
+                hits.append({"stem": n["stem"], "line": i, "text": s[:180]})
+                break
+    hits.sort(key=lambda h: len(h["text"]), reverse=True)   # 长句信息量更大
+    seen, uniq = set(), []                                  # 同一句在文稿与 wiki 页里常有副本
+    for h in hits:
+        k = re.sub(r"\s+", "", h["text"])[:40]
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(h)
+    return uniq[:limit]
+
+
+def sem_render_stub(target: str, mentions, related):
+    """提取式落点页：定义由代码给，正文全是库内原文摘录。"""
+    lines = ["---", "tags:", "  - concept", "  - auto-stub",
+             f"date: {date.today().isoformat()}",
+             "generated_by: amk dream-semantic", "---", "",
+             f"# {target}", "",
+             f"> 自动生成的概念落点页：汇总库内提到「{target}」的 {len(mentions)} 处原文。"
+             "正文全部摘自现有笔记、未做改写；需要展开时人工扩写，不要在这里堆推测。", "",
+             "## 库内出现", ""]
+    for m in mentions:
+        lines.append(f"- [[{m['stem']}]]（第 {m['line']} 行）——「{m['text']}」")
+    if related:
+        lines += ["", "## 相关", ""] + [f"- [[{r}]]" for r in related[:5]]
+    return "\n".join(lines) + "\n", len(mentions)
+
+
+def sem_render_wiki_index(dir_rel: str, intro: str, groups, notes_in_dir):
+    """把 LLM 的分组结果渲染成索引页；返回 (markdown, 引用条数)。"""
+    stem_of = {n["rel"]: n["stem"] for n in notes_in_dir}
+    lines = ["---", "tags:", "  - index", "  - wiki",
+             f"date: {date.today().isoformat()}",
+             "generated_by: amk dream-semantic", "---", "",
+             f"# {Path(dir_rel).name} 索引（自动生成）", "",
+             "> 本页由 `amk.py dream-semantic --task wiki` 提案生成，经 `dream-apply --yes` 落盘。"
+             "每次重新生成会覆盖，手写内容请放到别的文件。", ""]
+    if intro:
+        lines += [intro.strip(), ""]
+    used = 0
+    for g in groups:
+        name = str(g.get("name") or "").strip() or "其他"
+        lines += [f"## {name}", ""]
+        for it in g.get("items") or []:
+            rel = str(it.get("path") or "").strip()
+            if rel not in stem_of:
+                continue
+            desc = str(it.get("desc") or "").strip().replace("\n", " ")[:80]
+            lines.append(f"- [[{stem_of[rel]}]] — {desc}" if desc else f"- [[{stem_of[rel]}]]")
+            used += 1
+        lines.append("")
+    missing = [n["stem"] for n in notes_in_dir if f"[[{n['stem']}]]" not in "\n".join(lines)]
+    if missing:
+        lines += ["## 未归类", ""] + [f"- [[{m}]]" for m in sorted(missing)] + [""]
+    return "\n".join(lines) + "\n", used
+
+
+def cmd_dream_semantic(args):
+    vault = Path(args.vault).expanduser().resolve()
+    out_root = Path(args.out).expanduser().resolve()
+    tmp_dir = out_root / DREAM_TMP_NAME
+    if not vault.exists():
+        print(f"vault 不存在：{vault}")
+        return 2
+    base, key = sem_llm_config(args)
+    if not key:
+        print("找不到 FreeLLMAPI key：设 FREELMAPI_KEY 或让 config.yaml 里有 freellmapi provider")
+        return 2
+    skip = set(x.strip() for x in args.skip.split(",") if x.strip()) | SEM_SKIP_DIRS
+    model = args.model
+
+    lock = DreamLock(vault)
+    if not lock.acquire():
+        return 1
+    items, counters = [], {"edit": 0, "create": 0, "keep": 0, "error": 0}
+    calls = 0
+    try:
+        notes = sem_index(vault, skip)
+        print(f"Phase 1 Index: {len(notes)} 篇笔记 · 网关 {base} · 模型 {model}")
+
+        # ── Phase 2/3 gap：断链 → 候选 → LLM 判断 → 提案
+        if args.task in ("gap", "both"):
+            broken = sem_broken_links(notes, min_hits=args.min_hits)
+            targets = sorted(broken.items(), key=lambda kv: (-kv[1]["count"], kv[0]))
+            targets = targets[:args.max_targets]
+            print(f"Phase 2 Gap: 断链目标 {len(broken)} 个，本次处理 {len(targets)} 个"
+                  f"（min_hits={args.min_hits}）")
+            for idx, (tgt, info) in enumerate(targets, 1):
+                if calls >= args.max_calls:
+                    print(f"  ⚠ 达到调用预算 {args.max_calls}，停止 gap 阶段")
+                    break
+                cands = sem_candidates(tgt, notes, k=args.top_k)
+                ctx = "\n".join(f"- {r['file']}:{r['line']} — {r['ctx']}" for r in info["refs"][:4])
+                cand_lines = "\n".join(f"{i}. {c}" for i, c in enumerate(cands, 1)) or "（无）"
+                allow_create = args.allow_create and info["count"] >= args.min_create_hits
+                user = (f"断链：[[{tgt}]]\n引用 {info['count']} 次。上下文：\n{ctx}\n\n"
+                        f"候选（库内真实存在，序号可直接引用）：\n{cand_lines}\n\n"
+                        + ("候选为空或都不合适时可以 create。" if allow_create
+                           else "本次只允许 link 或 keep，不要 create。"))
+                calls += 1
+                try:
+                    out = sem_llm_json(base, key, model, SEM_SYS_GAP, user, timeout=args.timeout)
+                except Exception as e:
+                    counters["error"] += 1
+                    items.append({"task": "gap", "link_target": tgt, "action": "keep",
+                                  "confidence": "low", "reason": f"LLM 失败：{e}",
+                                  "refs": info["refs"]})
+                    continue
+                action = str(out.get("action") or "keep").lower()
+                conf = float(out.get("confidence") or 0)
+                reason = str(out.get("reason") or "")[:120]
+                choice = sem_resolve_choice(out.get("target"), cands) if action == "link" else None
+
+                if action == "link" and choice and conf >= args.min_conf \
+                        and sem_linkable(tgt, Path(choice).stem):
+                    new_stem = Path(choice).stem
+                    full = vault / (choice if choice.endswith(".md") else choice + ".md")
+                    if not full.exists():        # 候选必须是真实文件（防模型编路径）
+                        full = None
+                    for r in info["refs"]:
+                        new_raw = f"[[{new_stem}|{r['alias']}]]" if r["alias"] else f"[[{new_stem}]]"
+                        if r["raw"] == new_raw or full is None:
+                            continue
+                        if Path(r["file"]).stem == new_stem:   # 自链接：改了等于链到自己
+                            continue
+                        # sha 必须取「被改的那个文件」：取候选文件的 sha 等于拿错文件做完整性校验
+                        sha = sha256_file(vault / r["file"])
+                        items.append({"task": "gap", "link_target": tgt, "action": "edit",
+                                      "target": r["file"], "sha": sha, "line": r["line"],
+                                      "proposed_edit": {"old": r["raw"], "new": new_raw},
+                                      "confidence": "high" if conf >= 0.9 else "medium",
+                                      "reason": reason, "llm_target": choice})
+                    counters["edit"] += 1
+                    print(f"  [{idx}/{len(targets)}] [[{tgt}]] → [[{new_stem}]] ({conf:.2f}) "
+                          f"{info['count']} 处")
+                elif action == "create" and allow_create:
+                    safe = re.sub(r"[^\w\u4e00-\u9fff\- ]+", "", tgt).strip().replace(" ", "-")
+                    path = f"{args.create_dir.rstrip('/')}/{safe}.md"
+                    if re.search(r"索引|汇总|index|changelog", tgt, re.I):
+                        counters["keep"] += 1          # 索引/汇总型页面该放哪，由人决定归属
+                        items.append({"task": "gap", "link_target": tgt, "action": "keep",
+                                      "confidence": "low",
+                                      "reason": "索引/汇总型目标，归属由人决定", "refs": info["refs"]})
+                        continue
+                    if not safe or (vault / path).exists():
+                        counters["keep"] += 1
+                        items.append({"task": "gap", "link_target": tgt, "action": "keep",
+                                      "confidence": "low",
+                                      "reason": f"落点页已存在或名字不可用：{path}",
+                                      "refs": info["refs"]})
+                        continue
+                    if args.llm_page:
+                        content, why, used = sem_page_content(
+                            base, key, model, tgt, [r["ctx"] for r in info["refs"]],
+                            [n["stem"] for n in notes], [n["stem"] for n in notes])
+                        calls += used
+                    else:
+                        mentions = sem_collect_mentions(notes, tgt, limit=6)
+                        if len(mentions) < 2:
+                            content, why = None, f"库内提到它的原文只有 {len(mentions)} 处，素材不足"
+                        else:
+                            content, why = sem_render_stub(tgt, mentions, cands[:5])
+                            why = "ok"
+                    if content:
+                        items.append({"task": "gap", "link_target": tgt, "action": "create",
+                                      "create_file": {"path": path, "content": content,
+                                                      "overwrite": False},
+                                      "confidence": "high" if not args.llm_page else "medium",
+                                      "reason": reason})
+                        counters["create"] += 1
+                        print(f"  [{idx}/{len(targets)}] + 新建 {path}（源 {info['count']} 处引用）")
+                    else:
+                        counters["keep"] += 1
+                        items.append({"task": "gap", "link_target": tgt, "action": "keep",
+                                      "confidence": "low", "reason": f"create 校验不过：{why}",
+                                      "refs": info["refs"]})
+                else:
+                    counters["keep"] += 1
+                    items.append({"task": "gap", "link_target": tgt, "action": "keep",
+                                  "confidence": "low" if conf < args.min_conf else "medium",
+                                  "reason": reason or "无合适候选", "refs": info["refs"]})
+
+        # ── Phase 4 wiki：为目录生成索引页（记忆表示）
+        if args.task in ("wiki", "both"):
+            for dir_rel in [d.strip() for d in args.wiki_dirs.split(",") if d.strip()]:
+                d = vault / dir_rel
+                if not d.exists():
+                    print(f"Phase 4 Wiki: 目录不存在，跳过 {dir_rel}")
+                    continue
+                in_dir = [n for n in notes if n["rel"].startswith(dir_rel.rstrip("/") + "/")]
+                if len(in_dir) < args.min_wiki_files:
+                    print(f"Phase 4 Wiki: {dir_rel} 只有 {len(in_dir)} 篇，跳过（阈值 {args.min_wiki_files}）")
+                    continue
+                if calls >= args.max_calls:
+                    print(f"  ⚠ 达到调用预算 {args.max_calls}，停止 wiki 阶段")
+                    break
+                brief = []
+                for n in in_dir[:args.max_wiki_files]:
+                    body = split_frontmatter(read_text(n["path"]))[1]
+                    head = re.sub(r"\s+", " ", body.strip())[:180]
+                    brief.append(f"- {n['rel']} :: {head}")
+                user = (f"目录：{dir_rel}（{len(in_dir)} 篇）\n\n"
+                        + "\n".join(brief)
+                        + "\n\n只允许使用上面出现的 path 原文。")
+                calls += 1
+                try:
+                    out = sem_llm_json(base, key, model, SEM_SYS_WIKI, user, timeout=args.timeout,
+                                       max_tokens=2500)
+                except Exception as e:
+                    counters["error"] += 1
+                    print(f"  ✗ wiki 索引生成失败：{e}")
+                    continue
+                md, used = sem_render_wiki_index(dir_rel, out.get("intro") or "",
+                                                 out.get("groups") or [], in_dir)
+                if used < max(2, len(in_dir) // 3):
+                    counters["keep"] += 1
+                    print(f"  ✗ wiki 索引覆盖不足（{used}/{len(in_dir)}），丢弃")
+                    continue
+                path = f"{dir_rel.rstrip('/')}/_index.md"
+                exists = (vault / path).exists()
+                cf = {"path": path, "content": md, "overwrite": bool(exists)}
+                if exists:
+                    cf["sha"] = sha256_file(vault / path)
+                items.append({"task": "wiki", "action": "create", "create_file": cf,
+                              "confidence": "high", "reason": f"覆盖 {used}/{len(in_dir)} 篇"})
+                counters["create"] += 1
+                print(f"Phase 4 Wiki: {path}（{used}/{len(in_dir)} 篇"
+                      f"{'，覆盖已有' if exists else ''}）")
+
+        # ── Phase 5 Propose
+        for i, it in enumerate(items, 1):
+            it["id"] = f"p{i:03d}"
+            it["status"] = "pending"
+            it["applied_at"] = None
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+        run_dir = out_root / f"{date.today().isoformat()}-{run_id}"
+        manifest = {"version": 2, "kind": "semantic", "run_id": run_id,
+                    "generated_at": datetime.now().isoformat(timespec="seconds"),
+                    "vault": str(vault), "model": model, "base_url": base,
+                    "stats": {"notes": len(notes), "llm_calls": calls, **counters},
+                    "items": items}
+        lines = [f"# dream-semantic 提案 — {date.today().isoformat()}", "",
+                 f"- run: `{run_id}` · 模型 `{model}` · LLM 调用 {calls} 次",
+                 f"- vault: `{vault}`",
+                 f"- edit **{counters['edit']}** · create **{counters['create']}** · "
+                 f"keep **{counters['keep']}** · error **{counters['error']}**", "",
+                 "> 本目录只含提案。写入 L1 必须 `amk.py dream-apply <run-dir> --yes`。",
+                 "> 语义判断来自 LLM，**逐条看 reason 再勾选**；keep 条目不需要处理。", ""]
+        edits = [it for it in items if it["action"] == "edit"]
+        creates = [it for it in items if it["action"] == "create"]
+        keeps = [it for it in items if it["action"] == "keep"]
+        if edits:
+            lines += ["## 改链提案", "", "| id | 断链 | 改为 | 文件 | 行 | 理由 |", "|---|---|---|---|---|---|"]
+            for it in edits:
+                lines.append(f"| {it['id']} | `[[{it['link_target']}]]` | "
+                             f"`{it['proposed_edit']['new']}` | `{it['target']}` | "
+                             f"{it.get('line', '')} | {it['reason']} |")
+            lines.append("")
+        if creates:
+            lines += ["## 新建 / 覆盖提案", "", "| id | 路径 | 理由 |", "|---|---|---|"]
+            for it in creates:
+                lines.append(f"| {it['id']} | `{it['create_file']['path']}` "
+                             f"({'覆盖' if it['create_file'].get('overwrite') else '新建'}) | {it['reason']} |")
+            lines.append("")
+        if keeps:
+            lines += ["## keep（不提案，仅供人工扫一眼）", "",
+                      "| 链接 | 次数 | 理由 |", "|---|---|---|"]
+            for it in keeps:
+                n = it["refs"][0]["file"].count("/") if it.get("refs") else 0
+                lines.append(f"| `[[{it['link_target']}]]` | "
+                             f"{len(it.get('refs') or [])}{'+' if n else ''} | {it['reason']} |")
+            lines.append("")
+        text_md = "\n".join(lines)
+        if args.dry_run:
+            print(text_md)
+            print(f"\n[dry-run] 未写文件。将写入：{run_dir}")
+        else:
+            dream_safe_write(run_dir / "manifest.json",
+                             json.dumps(manifest, ensure_ascii=False, indent=2), tmp_dir)
+            dream_safe_write(run_dir / "proposal.md", text_md, tmp_dir)
+            print(f"✔ 提案已写入 {run_dir}")
+            print(f"  edit {counters['edit']} · create {counters['create']} · "
+                  f"keep {counters['keep']} · error {counters['error']} · 调用 {calls} 次")
+        return 0
+    finally:
+        lock.release()
 
 
 # ---------------------------------------------------------------- verify（C 方案：状态实测）
@@ -2704,6 +3361,33 @@ def build_parser():
     sp.add_argument("--only", help="只处理文件名含该子串的笔记")
     sp.add_argument("--dry-run", action="store_true", help="只打印报告，不写文件")
     sp.set_defaults(func=cmd_verify)
+
+    sp = sub.add_parser("dream-semantic",
+                        help="语义层 dreaming：断链补缺口 + 目录 wiki 索引（LLM 判断，只写 dream-output/）")
+    add_vault(sp)
+    sp.add_argument("--out", default=DREAM_DEFAULT_OUT, help=f"提案输出根目录（默认 {DREAM_DEFAULT_OUT}）")
+    sp.add_argument("--task", choices=["gap", "wiki", "both"], default="gap",
+                    help="gap=断链补缺口；wiki=目录索引页；both=两件都做（默认 gap）")
+    sp.add_argument("--model", default="qwen-flash", help="网关模型名（默认 qwen-flash：0.2s、JSON 稳）")
+    sp.add_argument("--api-base", help="网关 base_url（默认读 config.yaml / FREELMAPI_BASE_URL）")
+    sp.add_argument("--skip", default="", help="额外跳过的顶层目录，逗号分隔")
+    sp.add_argument("--min-hits", type=int, default=1, help="断链至少被引用几次才处理（默认 1）")
+    sp.add_argument("--max-targets", type=int, default=40, help="本次最多处理多少个断链目标（默认 40）")
+    sp.add_argument("--top-k", type=int, default=8, help="每个断链给 LLM 几个候选（默认 8）")
+    sp.add_argument("--min-conf", type=float, default=SEM_MIN_CONF,
+                    help=f"改链所需最低置信度（默认 {SEM_MIN_CONF}）")
+    sp.add_argument("--allow-create", action="store_true", help="允许提案新建缺失页（默认只改链/keep）")
+    sp.add_argument("--min-create-hits", type=int, default=3, help="新建页要求的最少引用次数（默认 3）")
+    sp.add_argument("--create-dir", default="wiki/concepts", help="新建页放哪个目录（默认 wiki/concepts）")
+    sp.add_argument("--llm-page", action="store_true",
+                    help="新页由模型整篇生成（默认只做「提取式落点页」：正文全用库内原文摘录，无幻觉）")
+    sp.add_argument("--wiki-dirs", default="wiki/concepts", help="要生成索引页的目录，逗号分隔")
+    sp.add_argument("--min-wiki-files", type=int, default=5, help="目录少于这么多篇就不生成索引（默认 5）")
+    sp.add_argument("--max-wiki-files", type=int, default=60, help="索引最多归纳多少篇（默认 60）")
+    sp.add_argument("--max-calls", type=int, default=120, help="LLM 调用硬预算（默认 120）")
+    sp.add_argument("--timeout", type=int, default=90, help="单次调用超时秒数（默认 90）")
+    sp.add_argument("--dry-run", action="store_true", help="只打印提案，不写文件")
+    sp.set_defaults(func=cmd_dream_semantic)
 
     return p
 

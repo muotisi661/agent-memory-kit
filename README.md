@@ -167,6 +167,7 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 | `amk.py dream-apply RUN --yes` | 应用提案（默认 dry-run，校验 sha256，`--only p001` 可选条） |
 | `amk.py dream-status --vault PATH` | 提案 pending/applied 状态 + 锁 + 最新 runtime 摘要 |
 | `amk.py verify --vault PATH` | **状态实测**：路径/命令/端口/配置此刻是否成立 → `dream-output/runtime-<date>.md` |
+| `amk.py dream-semantic --vault PATH` | **语义层 dreaming**：断链补缺口（改链/建落点页）+ 目录 wiki 索引 → `dream-output/`，可 apply |
 
 ```bash
 # 典型的维护节奏
@@ -176,17 +177,26 @@ amk.py boot --vault "$VAULT" --query "上次那个部署脚本放哪了"
 amk.py verify --vault "$VAULT"        # 想确认「笔记里写的路径/端口现在还在不在」
 ```
 
-### dream 与 verify 的分工
+### dream / verify / dream-semantic 的分工
 
-| | `dream` | `verify` |
-|---|---|---|
-| 证据 | 历史会话（state.db，离线） | 此刻本机（`netstat` / `which` / `Path.exists()`） |
-| 判什么 | 端口 / 版本有没有对立值 | 路径 / 命令 / 端口 / 配置值现在成不成立 |
-| 产物 | `dream-output/<run>/manifest.json`，可 apply | `dream-output/runtime-<date>.md`，**不可 apply** |
-| 是否刷新 `verified` | apply 时由人决定 | **从不**（实测只证明单个值今天对） |
+对应 Anthropic「components of agent memory」里的 dreaming：三种子命令各管一种「证据」，互不合并。
+
+| | `dream` | `verify` | `dream-semantic` |
+|---|---|---|---|
+| 证据 | 历史会话（state.db，离线） | 此刻本机（`netstat` / `which` / `Path.exists()`） | 笔记互链结构 + 库内正文 |
+| 判什么 | 端口 / 版本有没有对立值 | 路径 / 命令 / 端口 / 配置值现在成不成立 | 断链该改指哪、缺页要不要建、目录索引长什么样 |
+| 用模型 | 不用（正则 + 数值比对） | 不用（探针） | 用（OpenAI 兼容网关，默认本地 FreeLLMAPI） |
+| 产物 | `dream-output/<run>/manifest.json`，可 apply | `dream-output/runtime-<date>.md`，**不可 apply** | `dream-output/<run>/manifest.json`，可 apply |
+| 是否刷新 `verified` | apply 时由人决定 | **从不**（实测只证明单个值今天对） | 不涉及 |
 
 `verify` 的命令白名单写死在代码里（四个 `probe_*` 函数），笔记正文只提供参数；它不执行笔记里的
 任何字符串。想让它成为「每天跑一次」的轻量检查是安全的，让它和 `dream` 合并则不是。
+
+`dream-semantic` 的两条安全底线（模型是弱模型，不能靠提示词自律）：
+
+- **候选由代码给，答案必须落回候选**：模型只能从 `sem_candidates()` 算出的清单里挑，挑不回去就是 keep。
+- **新页默认是「提取式落点页」**：正文全是代码从库里摘的原句，模型只负责判断「该建哪页」。
+  `--llm-page` 才让模型整篇写，且要过五道校验（frontmatter 非空 / tags 全小写 / 有 H1 / 回链都在库里 / 不自链接）。
 
 `promote` 的安全设计：
 
