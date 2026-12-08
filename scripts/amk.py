@@ -2537,13 +2537,21 @@ def cmd_verify(args):
             s += f" +{len(r['also'])}"
         return s
 
+    def _detail_cell(r):
+        r"""通过项里「声称已删除 + 确实不存在」必须写清楚，否则表格读起来像矛盾：
+        `| 路径存在 | D:\...\硬件\ | 路径不存在 |` 放在「实测通过」区里，人第一眼会以为判错了。
+        """
+        if r["status"] == "passed" and not r["expect"]:
+            return f"符合「已不存在」：{r['detail']}"
+        return r["detail"]
+
     nolisten = [r for r in rows if r["status"] == "no_listen"]
     if nolisten:
         lines += ["## ⚠ 声称在跑但没有监听（可能只是没启动）", "",
                   "| id | 目标 | 行 | 声明 | 实测 |", "|---|---|---|---|---|"]
         for r in nolisten:
             lines.append(f"| {r['id']} | `{r['target']}` | {_line_cell(r)} | "
-                         f"`{_short(r['text'])}` | {r['detail']} |")
+                         f"`{_short(r['text'])}` | {_detail_cell(r)} |")
         lines.append("")
 
     skpd = [r for r in rows if r["status"] == "skipped"]
@@ -2552,7 +2560,7 @@ def cmd_verify(args):
                   "| id | 目标 | 行 | 类型 | 声明 | 原因 |", "|---|---|---|---|---|---|"]
         for r in skpd:
             lines.append(f"| {r['id']} | `{r['target']}` | {_line_cell(r)} | "
-                         f"{_KIND_LABEL[r['kind']]} | `{_short(r['text'], 50)}` | {r['detail']} |")
+                         f"{_KIND_LABEL[r['kind']]} | `{_short(r['text'], 50)}` | {_detail_cell(r)} |")
         lines.append("")
 
     passed = [r for r in rows if r["status"] == "passed"]
@@ -2563,7 +2571,7 @@ def cmd_verify(args):
         for r in passed:
             lines.append(f"| {r['id']} | `{r['target']}` | {_line_cell(r)} | "
                          f"{_KIND_LABEL[r['kind']]} | "
-                         f"`{_short(r['text'], 60)}` | {_short(r['detail'], 70)} |")
+                         f"`{_short(r['text'], 60)}` | {_short(_detail_cell(r), 78)} |")
         lines.append("")
 
     text_md = "\n".join(lines)
