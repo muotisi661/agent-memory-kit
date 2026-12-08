@@ -2328,6 +2328,20 @@ def sem_index(vault: Path, skip_dirs):
     return notes
 
 
+def sem_is_auto_stub(text: str) -> bool:
+    """是否 dream-semantic 自己生成的落点页（tags 含 auto-stub）。
+
+    这类页的正文是「库内原文摘录」，若把它的引用计入断链统计，同一句原文会被数两次，
+    严重时能靠 stub 互引把某个目标推过 min_hits —— 就是「左脚踩右脚」。所以：
+      · 引用计数只算正常笔记（sem_broken_links）
+      · 也不拿 stub 当摘录素材（sem_collect_mentions），避免摘录的摘录
+    """
+    fm, _ = split_frontmatter(text)
+    if not fm:
+        return False
+    return "auto-stub" in [t.lower() for t in parse_tags(fm)[0]]
+
+
 def sem_broken_links(notes, min_hits: int = 1):
     """扫全部笔记的 [[链接]]，返回 {目标: {count, refs[(file,line,raw,alias,ctx)]}}。
 
@@ -2338,7 +2352,9 @@ def sem_broken_links(notes, min_hits: int = 1):
     stem_set = {n["stem"] for n in notes}
     broken = {}
     for n in notes:
-        lines = read_text(n["path"]).splitlines()
+        text = read_text(n["path"])
+        is_stub = sem_is_auto_stub(text)
+        lines = text.splitlines()
         in_fence = False
         for i, line in enumerate(lines, 1):
             if line.strip().startswith("```"):
@@ -2352,15 +2368,18 @@ def sem_broken_links(notes, min_hits: int = 1):
                     continue
                 if tgt in rel_set or tgt.split("/")[-1] in stem_set:
                     continue
-                d = broken.setdefault(tgt, {"count": 0, "refs": []})
+                d = broken.setdefault(tgt, {"count": 0, "normal": 0, "refs": []})
                 d["count"] += 1
+                if not is_stub:
+                    d["normal"] += 1
                 if len(d["refs"]) < 8:
                     d["refs"].append({"file": n["rel"], "line": i,
                                       "raw": m.group(0),
                                       "alias": (m.group(2) or "").lstrip("|"),
                                       "ctx": line.strip()[:160]})
     if min_hits > 1:
-        broken = {k: v for k, v in broken.items() if v["count"] >= min_hits}
+        # 只按正常笔记的引用数过门槛：落点页自己的摘录不能把目标抬进建页队列
+        broken = {k: v for k, v in broken.items() if v.get("normal", 0) >= min_hits}
     return broken
 
 
@@ -2566,7 +2585,10 @@ def sem_collect_mentions(notes, target: str, limit: int = 6):
     for n in notes:
         if sem_norm(n["stem"]) == tn or n["stem"].lower() in SEM_META_STEMS:
             continue                       # 不摘自己（它还不存在），也不摘流水/索引
-        for i, line in enumerate(read_text(n["path"]).splitlines(), 1):
+        src = read_text(n["path"])
+        if sem_is_auto_stub(src):
+            continue                       # 不拿落点页当素材：那是摘录的摘录，会自我复读
+        for i, line in enumerate(src.splitlines(), 1):
             s = line.strip()
             if not s or s.startswith("#") or s.startswith("```") or s.startswith("|"):
                 continue
