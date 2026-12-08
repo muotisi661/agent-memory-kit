@@ -2173,6 +2173,16 @@ def cmd_dream_apply(args):
 
     dream_safe_write(mpath, json.dumps(manifest, ensure_ascii=False, indent=2),
                      Path(manifest.get("out_tmp") or (run_dir / DREAM_TMP_NAME)))
+
+    # 写入即盖章：被 dream 改过的笔记自带「哪天 / 谁 / 什么模型」，不靠文件末尾那行
+    if getattr(args, "stamp", True) and changed:
+        n_stamped = 0
+        for rel in changed:
+            st, _ = stamp_file(vault / rel, "dream-semantic", manifest.get("model"))
+            n_stamped += (st == "stamped")
+        print(f"已给 {n_stamped} 个文件写 updated / updated_by / model"
+              f"（其余无 frontmatter 或本就一致）")
+
     print(f"\n改了 {len(changed)} 个文件：" + ("、".join(changed) if changed else "无"))
     print("未做任何 git 操作。")
 
@@ -2857,6 +2867,113 @@ def cmd_dream_semantic(args):
         lock.release()
 
 
+# ---------------------------------------------------------------- stamp
+#
+# 「谁、哪天、用什么模型改的」写进 frontmatter，不写文件末尾。依据：
+#   1) 检索上两者无差别 —— qmd 索引整篇原文（含 frontmatter），实测加 3 行后
+#      vsearch top1：长文 65%→65%、短文 81%→82%，排名全同
+#   2) 管理上末尾已经裂成 4 种格式（*最后更新：*、*最后更新: *、*创建：X | 最后更新：Y*、
+#      > 最后更新: X | 总文件数: N），脚本没法统一读；frontmatter 改的是键，永远一行
+#   3) author: 在库里已被占用（25 篇，抖音原作者：小白debug / 玄离199…），写入者用 updated_by
+#
+# 只用替换式写入：已有键就换值，没有才追加。绝不往文件末尾追加第二行。
+
+STAMP_DEFAULT_BY = "agent"
+STAMP_KEYS = ("updated", "updated_by", "model")
+
+
+def _fm_set(fm: str, key: str, value: str) -> str:
+    """frontmatter 里设置 key: value。存在则替换（连同块标量的缩进行），否则追加。"""
+    lines = fm.splitlines()
+    pat = re.compile(rf"^{re.escape(key)}[ \t]*:")
+    for i, l in enumerate(lines):
+        if not pat.match(l):
+            continue
+        j = i + 1
+        while j < len(lines) and lines[j].strip() and lines[j][:1] in (" ", "\t"):
+            j += 1
+        lines[i:j] = [f"{key}: {value}"]
+        return "\n".join(lines)
+    lines.append(f"{key}: {value}")
+    return "\n".join(lines)
+
+
+def _write_keep_eol(p: Path, text: str) -> None:
+    """保留原行尾：整篇转 LF 会把「改一个字段」显示成全文 diff。"""
+    raw = p.read_bytes()
+    eol = "\r\n" if b"\r\n" in raw else "\n"
+    tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
+    tmp.write_bytes(text.replace("\r\n", "\n").replace("\n", eol).encode("utf-8"))
+    os.replace(tmp, p)
+
+
+def stamp_file(p: Path, by: str, model: str = None, day: str = None, dry: bool = False):
+    """写 updated / updated_by / model。返回 (状态, 文件)。
+
+    状态：stamped（已改）/ unchanged（本来就是这样）/ no-frontmatter（跳过）/ missing
+    没有 frontmatter 的文件不擅自造一个 —— 那会把正文首行弄成 YAML。
+    """
+    if not p.exists():
+        return "missing", p
+    text = read_text(p)
+    fm, body = split_frontmatter(text)
+    if fm is None:
+        return "no-frontmatter", p
+    day = day or date.today().isoformat()
+    new_fm = _fm_set(fm, "updated", day)
+    new_fm = _fm_set(new_fm, "updated_by", by)
+    if model:
+        new_fm = _fm_set(new_fm, "model", model)
+    if new_fm.strip() == fm.strip():
+        return "unchanged", p
+    new_text = f"---\n{new_fm}\n---\n{body}"
+    if new_text == text:
+        return "unchanged", p
+    if not dry:
+        _write_keep_eol(p, new_text)
+    return "stamped", p
+
+
+def _stamp_targets(vault: Path, files_arg: str):
+    targets = []
+    for f in [x.strip() for x in (files_arg or "").split(",") if x.strip()]:
+        p = (vault / f).resolve()
+        if p.is_dir():
+            targets += sorted(p.rglob("*.md"))
+        else:
+            targets.append(p)
+    return targets
+
+
+def cmd_stamp(args):
+    vault = Path(args.vault).expanduser().resolve()
+    if not vault.exists():
+        print(f"vault 不存在：{vault}")
+        return 2
+    targets = _stamp_targets(vault, args.files)
+    if not targets:
+        print("没有目标文件（--files 支持逗号分隔的文件或目录）")
+        return 2
+    counters = {"stamped": 0, "unchanged": 0, "no-frontmatter": 0, "missing": 0}
+    for p in targets:
+        st, _ = stamp_file(p, args.by, args.model, args.date, dry=args.dry_run)
+        counters[st] += 1
+        try:
+            rel = p.relative_to(vault).as_posix()
+        except ValueError:
+            rel = str(p)
+        if st == "stamped":
+            print(f"  ✔ {rel}  updated={args.date or date.today().isoformat()} "
+                  f"updated_by={args.by}" + (f" model={args.model}" if args.model else ""))
+        elif st in ("no-frontmatter", "missing"):
+            print(f"  - 跳过（{st}）：{rel}")
+    mode = "dry-run" if args.dry_run else "写入"
+    print(f"[{mode}] {len(targets)} 个文件：盖章 {counters['stamped']} · "
+          f"未变 {counters['unchanged']} · 无 frontmatter {counters['no-frontmatter']} · "
+          f"不存在 {counters['missing']}")
+    return 0
+
+
 # ---------------------------------------------------------------- refresh-index
 #
 # 索引/说明型文件（README / index / reports/README）里的统计数字，手写必然过期：
@@ -3514,6 +3631,8 @@ def build_parser():
     sp.add_argument("run_dir", help="dream 输出目录（dream-output/<date>-<id>）")
     sp.add_argument("--yes", action="store_true", help="真正写入（不加则只打印 diff）")
     sp.add_argument("--only", help="只应用这些 id（逗号分隔，如 p001,p003）")
+    sp.add_argument("--no-stamp", dest="stamp", action="store_false",
+                    help="不写 updated/updated_by/model（默认写）")
     sp.set_defaults(func=cmd_dream_apply)
 
     sp = sub.add_parser("dream-status", help="列出提案状态与 .dream-lock 情况")
@@ -3565,6 +3684,17 @@ def build_parser():
                     help="要处理的文件，逗号分隔（默认 README.md,index.md,reports/README.md）")
     sp.add_argument("--write", action="store_true", help="真正写回；不加则只检查")
     sp.set_defaults(func=cmd_refresh_index)
+
+    sp = sub.add_parser("stamp",
+                        help="把 updated / updated_by / model 写进 frontmatter（替换式，绝不追加）")
+    add_vault(sp)
+    sp.add_argument("--files", required=True, help="文件或目录，逗号分隔（相对 vault）")
+    sp.add_argument("--by", default=STAMP_DEFAULT_BY,
+                    help="写入者：agent / cron / dream-semantic / verify / 人工")
+    sp.add_argument("--model", default=None, help="使用的模型（不传则不动 model 字段）")
+    sp.add_argument("--date", default=None, help="日期，默认今天")
+    sp.add_argument("--dry-run", action="store_true", help="只打印，不写")
+    sp.set_defaults(func=cmd_stamp)
 
     return p
 

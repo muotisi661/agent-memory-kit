@@ -36,3 +36,4 @@ tests/step9/out*/
 # Step 10 fixture 生成物（同上）
 tests/step10/vault/
 tests/step10/readme.bak
+tests/step11/vault/
