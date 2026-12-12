@@ -79,6 +79,15 @@ CANON_TAGS = {
     "project", "decision", "pitfall", "archive", "reference", "system",
 }
 
+# 类型标签：每篇笔记必须至少有一个（决定"这是什么"），且不该堆砌 >2 个。
+# 领域/专有名词标签（proxy、freellmapi、whisper…）不在此表内，也不受限 —— 它们是检索抓手。
+TYPE_TAGS = {
+    "reference", "concept", "entity", "record", "conversation", "session-note",
+    "workflow", "procedure", "report", "douyin-transcript", "snapshot",
+    "changelog", "index", "template", "todo", "config", "pitfall", "idea",
+    "auto-stub", "profile", "archive",
+}
+
 # 易腐值：出现这些就说明在记录会变的值
 PERISHABLE_RE = re.compile(
     r"(端口|password|passwd|密码|token|api[_ ]?key|密钥|secret|"
@@ -717,9 +726,12 @@ def cmd_lint(args):
             tag = "重复" in pr or "不合法" in pr
             note = "（需人工修，--fix 不会动它）" if "混进了键值对" in pr else ""
             (errors if tag else warns).append(f"{rel}: {pr}{note}")
-        odd = [t for t in tags if t not in CANON_TAGS]
-        if odd:
-            warns.append(f"{rel}: 非标准标签 {odd}（可用但要统一）")
+        # 类型标签：必须有、且不堆砌（领域/专有名词标签不限制，它们是检索抓手）
+        types = [t for t in tags if t in TYPE_TAGS]
+        if tags and not types:
+            warns.append(f"{rel}: 缺类型标签（reference/concept/entity/record/conversation/session-note/workflow/procedure/report 里选一）")
+        elif len(types) > 2:
+            warns.append(f"{rel}: 类型标签堆砌 {types}（保留最贴切的 1~2 个）")
 
         # 2) wikilink 死链
         # 路径式链接（[[agent-memory/index]]、[[references/代理工具配置]]）在 Obsidian 里按
