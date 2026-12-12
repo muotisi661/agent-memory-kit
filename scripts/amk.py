@@ -678,6 +678,10 @@ def cmd_init(args):
 # ---------------------------------------------------------------- lint
 
 def collect_wikilinks(text: str):
+    # 先剥掉 fenced code block 与行内代码：`[[Docker实践]]` 这类语法示例/描述不是链接。
+    # 不剥会让「在正文里描述某个双链」的历史记录永远被算成死链（自指噪声，实测两处）。
+    text = re.sub(r"```.*?```", "", text, flags=re.S)
+    text = re.sub(r"`[^`\n]*`", "", text)
     return re.findall(r"\[\[([^\]|#]+)", text)
 
 
@@ -718,10 +722,19 @@ def cmd_lint(args):
             warns.append(f"{rel}: 非标准标签 {odd}（可用但要统一）")
 
         # 2) wikilink 死链
+        # 路径式链接（[[agent-memory/index]]、[[references/代理工具配置]]）在 Obsidian 里按
+        # vault 根相对路径解析；而 all_names 里只有文件名 → 这类合法链接会被全判成死链。
+        # 修法：文件名匹配不上时，再按真实路径验一次（只放宽「确实存在」的，不放过真死链）。
         for link in collect_wikilinks(body):
             key = link.strip().lower()
-            if key and key not in all_names:
-                warns.append(f"{rel}: 死链 [[{link}]]")
+            if not key:
+                continue
+            if key in all_names:
+                continue
+            _target_rel = key if key.endswith(".md") else key + ".md"
+            if (vault / _target_rel).exists() or (vault / key).exists():
+                continue
+            warns.append(f"{rel}: 死链 [[{link}]]")
 
         # 3) 相对路径指针死链
         for m in re.finditer(r"`(memory/[\w\-./]+\.md)`", body):
