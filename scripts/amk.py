@@ -476,12 +476,15 @@ def parse_tags(fm: str):
         if inline:
             # 字符串形式：'["a","b"]' 或 "a, b"
             if inline.startswith("["):
-                try:
-                    tags += [str(t).strip() for t in json.loads(
-                        inline.replace("'", '"'))]
-                except Exception:
-                    problems.append(f"tags 行不是合法数组：{inline[:40]}")
-                    tags += [t.strip(" '\"[]") for t in inline.split(",") if t.strip()]
+                # `[a]`、`["a","b"]`、`[a, b]` 都是合法 YAML 数组；本脚本零依赖不引 PyYAML，
+                # 手写解析（此前的 json.loads 会拒掉未加引号的 [conversation] → 误报"不是合法数组"）
+                if not inline.rstrip().endswith("]"):
+                    problems.append(f"tags 行数组未闭合：{inline[:40]}")
+                body_in = inline.strip()[1:]
+                if body_in.rstrip().endswith("]"):
+                    body_in = body_in.rstrip()[:-1]
+                parts = [t.strip().strip("'\"") for t in body_in.split(",")]
+                tags += [t for t in parts if t]
             else:
                 problems.append("tags 用了单行字符串，建议改成 YAML 块数组")
                 tags += [t.strip(" '\"[]") for t in inline.split(",") if t.strip()]
@@ -694,6 +697,42 @@ def collect_wikilinks(text: str):
     return re.findall(r"\[\[([^\]|#]+)", text)
 
 
+def cmd_fmcheck(args):
+    """全库 frontmatter 硬错误检查。
+
+    lint 只扫 agent-memory/（48 篇）；本命令扫全库 450+ 篇，只报硬错误：
+      ① frontmatter 未闭合（开头有 --- 但没配对）
+      ② 顶层 key 重复（PyYAML 静默覆盖，Obsidian 属性面板会异常）
+      ③ tags 里混进键值对 / 非法字符
+    2026-12-13 加：5 篇 wiki/对话记录 里存在两个 tags: 块，靠随机抽查才发现，
+    YAML 解析不报错 → 必须机械检查。
+    """
+    vault = Path(args.vault).resolve()
+    errors, n = [], 0
+    for p in sorted(vault.rglob("*.md")):
+        rel = p.relative_to(vault).as_posix()
+        if any(s in rel for s in (".obsidian/", ".smart-env/", "archive/")):
+            continue
+        text = read_text(p)
+        fm, body = split_frontmatter(text)
+        if fm is None:
+            if text.lstrip().startswith("---"):
+                errors.append(f"{rel}: frontmatter 未闭合（开头有 --- 但没配对）")
+            continue
+        n += 1
+        fkeys = re.findall(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:', fm, re.M)
+        dups = sorted({k for k in fkeys if fkeys.count(k) > 1})
+        if dups:
+            errors.append(f"{rel}: frontmatter 顶层 key 重复 {dups}（YAML 静默覆盖后者）")
+        tags, problems = parse_tags(fm)
+        for pr in problems:
+            errors.append(f"{rel}: {pr}")
+    for e in errors:
+        print("  ✘ " + e)
+    print(f"扫描 {n} 篇（全库）· frontmatter 错误 {len(errors)}")
+    return 0 if not errors else 1
+
+
 def cmd_lint(args):
     vault = Path(args.vault).expanduser().resolve()
     if not vault.exists():
@@ -719,6 +758,12 @@ def cmd_lint(args):
         if fm is None:
             errors.append(f"{rel}: 缺 frontmatter")
             continue
+        # frontmatter 顶层 key 重复：PyYAML 静默让后者覆盖前者，不报错 → 必须自己查
+        # （2026-12-13 实测：5 篇 wiki/对话记录 里存在两个 tags: 块，靠随机抽查才发现）
+        fkeys = re.findall(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:', fm, re.M)
+        dups = sorted({k for k in fkeys if fkeys.count(k) > 1})
+        if dups:
+            errors.append(f"{rel}: frontmatter 顶层 key 重复 {dups}（YAML 静默覆盖，Obsidian 属性面板会异常）")
         tags, problems = parse_tags(fm)
         if not tags:
             warns.append(f"{rel}: 没有 tags")
@@ -3606,6 +3651,10 @@ def build_parser():
     sp.add_argument("--l0-path", help="L0 MEMORY.md 路径（flat 模式用，默认 Hermes 配置目录下的 memories/MEMORY.md）")
     sp.add_argument("--user-limit", type=int, default=DEFAULT_USER_LIMIT, help="USER.md 的字符上限（默认 1375）")
     sp.set_defaults(func=cmd_lint)
+
+    sp = sub.add_parser("fmcheck", help="全库 frontmatter 硬错误检查（重复 key / 未闭合 / tags 非法）")
+    add_vault(sp)
+    sp.set_defaults(func=cmd_fmcheck)
 
     sp = sub.add_parser("boot", help="生成会话启动上下文包")
     add_vault(sp)
