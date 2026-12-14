@@ -16,22 +16,36 @@
   现在统一：编辑保留原行尾、新建写 LF。
 - `tests/step13` 自身三处缺陷：第 11 节依赖 cwd、`pwd` 未取原生路径（git.exe 不认 `/d/...`）、
   中间输出落进仓库。
+- **`archive --to` / `--file` 边界**：`--to ../../x` 会把笔记 `shutil.move` 到库外之后才崩在
+  `relative_to()`；现在先校验（`--to` 只允许字母/数字/`.`/`_`/`-`，`--file` 必须在库内）。
+- **`create_file` 覆盖已存在文件必须带 sha256**：原先 `overwrite: true` 但缺 `sha` 就放行，
+  与 edit 分支的强制校验不一致。
+- **部分应用不再静默**：`dream-apply --yes` 里若有条目因「目标行已不存在」被跳过，
+  现在退出码 3 并提示重新跑 dream（原先 exit 0，脚本/agent 会当成全部应用）。
+- `dream_safe_write` 写 manifest / proposal 统一 LF（Windows 上原先跟着平台变成 CRLF）。
+
+### 其它
+
+- `lint` 全库 `rglob` 从三次降到一次；删掉从未使用的 `n_ok` 变量；
+  frontmatter 重复 key 检测的两份复制实现抽成 `dup_frontmatter_keys()`。
+- 文档计数按实测校正：闸门 **8 道**（门 0-7）、`tests/step13` **13 个闸门用例（八拦五放）+ 4 项自动推送**、
+  Obsidian 特有坑 **7 个**（docs/09 的「坑 3.5」此前没进 README 清单）。
 
 ### 新增
 
 - **git 提交硬闸门** [`adapters/hermes/git-hooks/pre-commit`](adapters/hermes/git-hooks/pre-commit)：
-  七道检查（`.dream-lock` / changelog / index / 批量 session-note / 新档案登记 / `verified` /
+  八道检查（`.dream-lock` / changelog / index / 批量 session-note / 新档案登记 / `verified` /
   凭据形态 / frontmatter 硬错误），路径与目录全部走环境变量，自带 `AMK_BYPASS=1` 应急出口。
 - **post-commit 自动推送** [`adapters/hermes/git-hooks/post-commit`](adapters/hermes/git-hooks/post-commit)：
   变基/合并中间态不推、远端分叉时 `pull --rebase --autostash` 重试、rebase 失败回滚（本地提交绝不丢）、
   推送失败只警告。代理与 SSL 后端可选（`AMK_PROXY_PORT` / `AMK_GIT_SSL_BACKEND`）。
 - **`AGENTS.md`**：clone 后必做三条（装 hook、`core.quotepath false`、验证真的在拦）、改动硬规则、
   闸门拒因对照表、dream 零产出怎么读、发版步骤。给 agent 读，与人读的 README 分工。
-- `docs/05-maintenance.md`「把收尾规则变成硬闸门」：软约束为何静默失效、七道闸门清单、
+- `docs/05-maintenance.md`「把收尾规则变成硬闸门」：软约束为何静默失效、八道闸门清单、
   五个实施坑（`.git/hooks/` 不进版本控制、Windows `core.hooksPath` 必须原生路径、
   `core.quotepath=false` 否则中文笔记静默漏检等），以及「dream 零产出 ≠ 健康」。
 - 第八条铁律 **硬闸门 > 软提示**。
-- `tests/step13`：11 个闸门用例（八拦三放）+ 4 项自动推送用例，自带临时仓库与 bare 远端，不依赖外部状态。
+- `tests/step13`：13 个闸门用例（八拦五放）+ 4 项自动推送用例，自带临时仓库与 bare 远端，不依赖外部状态。
 
 ### 文档
 
@@ -54,7 +68,7 @@
 - **维护**：五个定时任务的抽象版（会话同步 / 整理 / 占用率监控 / 深度体检 / dreaming 提案），
   以及白名单保护目录。
 - **反模式 16 条**：易腐值写死、索引「成功」但向量为空、同一件事存两份、状态写进记忆导致重做等。
-- **接入与迁移**：Hermes desktop 适配、从零迁移、Obsidian 落地流程（含 6 个特有坑）。
+- **接入与迁移**：Hermes desktop 适配、从零迁移、Obsidian 落地流程（含 7 个特有坑）。
 - **Dead Ends（认知墓碑）**：记录「试过且失败」的路线，附参考补丁。
 
 ### CLI（`scripts/amk.py`，15 个子命令）

@@ -464,6 +464,12 @@ def split_frontmatter(text: str):
     return m.group(1), text[m.end():]
 
 
+def dup_frontmatter_keys(fm: str) -> list:
+    """frontmatter 顶层 key 重复。PyYAML 静默让后者覆盖前者，不报错，只能自己数。"""
+    fkeys = re.findall(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:', fm, re.M)
+    return sorted({k for k in fkeys if fkeys.count(k) > 1})
+
+
 def parse_tags(fm: str):
     """从 frontmatter 文本抽 tags（宽松解析）。返回 (tags列表, 问题列表)。"""
     problems = []
@@ -723,8 +729,7 @@ def cmd_fmcheck(args):
                 errors.append(f"{rel}: frontmatter 未闭合（开头有 --- 但没配对）")
             continue
         n += 1
-        fkeys = re.findall(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:', fm, re.M)
-        dups = sorted({k for k in fkeys if fkeys.count(k) > 1})
+        dups = dup_frontmatter_keys(fm)
         if dups:
             errors.append(f"{rel}: frontmatter 顶层 key 重复 {dups}（YAML 静默覆盖后者）")
         tags, problems = parse_tags(fm)
@@ -744,8 +749,9 @@ def cmd_lint(args):
     c = use_color()
     layout = getattr(args, "layout", "nested")
     files = md_files(vault, [FLAT_DIR]) if layout == "flat" else md_files(vault, [MEMORY_DIR, KERNEL_DIR])
-    all_names = {p.stem.lower() for p in md_files(vault)}
-    all_names |= {p.name.lower() for p in md_files(vault)}
+    # 全库只展开一次：450+ 篇的库上 rglob 跑三遍是纯浪费
+    all_files = md_files(vault)
+    all_names = {p.stem.lower() for p in all_files} | {p.name.lower() for p in all_files}
 
     errors, warns, fixed, manual = [], [], [], []
 
@@ -763,8 +769,7 @@ def cmd_lint(args):
             continue
         # frontmatter 顶层 key 重复：PyYAML 静默让后者覆盖前者，不报错 → 必须自己查
         # （2026-12-13 实测：5 篇 wiki/对话记录 里存在两个 tags: 块，靠随机抽查才发现）
-        fkeys = re.findall(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:', fm, re.M)
-        dups = sorted({k for k in fkeys if fkeys.count(k) > 1})
+        dups = dup_frontmatter_keys(fm)
         if dups:
             errors.append(f"{rel}: frontmatter 顶层 key 重复 {dups}（YAML 静默覆盖，Obsidian 属性面板会异常）")
         tags, problems = parse_tags(fm)
@@ -918,7 +923,6 @@ def cmd_lint(args):
     if manual:
         print(color(f"  ✋ 需要人工修（含键值对粘连）：{len(manual)} 个文件", C_YEL, c))
 
-    n_ok = max(0, len(files) - len({e.split(':')[0] for e in errors}))
     print()
     summary = (f"扫描 {len(files)} 个文件 · 错误 {len(errors)} · 警告 {len(warns)}"
                f" · 修复 {len(fixed)}")
@@ -1323,6 +1327,15 @@ def cmd_archive(args):
         print(f"文件不存在：{src}", file=sys.stderr)
         return 2
     area = args.to or datetime.now().strftime("%Y-%m")
+    # --to 会拼进目标路径：只允许字母/数字/._-，否则 ../ 能把笔记移出库
+    if not re.fullmatch(r"[A-Za-z0-9._\-]+", area) or ".." in area:
+        print(f"非法 --to：{area!r}（只允许字母、数字、点、下划线、连字符）", file=sys.stderr)
+        return 2
+    try:
+        src.relative_to(vault)
+    except ValueError:
+        print(f"--file 必须在 vault 内：{src}", file=sys.stderr)
+        return 2
     dst = vault / "archive" / area / src.name
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
@@ -1586,7 +1599,7 @@ def dream_safe_write(path: Path, text: str, tmp_dir: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp = tmp_dir / f"{path.name}.{os.getpid()}.tmp"
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8", newline="\n")   # 程序产物统一 LF，别跟着平台漂
     try:
         if path.parent.stat().st_dev != tmp.stat().st_dev:
             raise OSError("cross-device")
@@ -2198,10 +2211,16 @@ def cmd_dream_apply(args):
             if p.exists():
                 if not cf.get("overwrite"):
                     bad.append((it, "目标已存在（提案未标记 overwrite）"))
-                elif cf.get("sha") and sha256_file(p) != cf["sha"]:
+                elif not cf.get("sha"):
+                    bad.append((it, "覆盖已存在文件必须带 sha256（与 edit 一致）"))
+                elif sha256_file(p) != cf["sha"]:
                     bad.append((it, "目标在提案后被修改（sha256 不匹配）"))
             continue
-        target = vault / it["target"]
+        try:
+            target = _inside_vault(vault, it["target"])
+        except RuntimeError as e:
+            bad.append((it, str(e)))
+            continue
         if not target.exists():
             bad.append((it, "目标文件不存在"))
             continue
@@ -2274,14 +2293,14 @@ def cmd_dream_apply(args):
     print(f"\n改了 {len(changed)} 个文件：" + ("、".join(changed) if changed else "无"))
     print("未做任何 git 操作。")
 
-    # 后续索引同步（Step 5 才实现，现在跳过）
-    try:
-        if "qmd-sync" in build_parser()._subparsers._group_actions[0].choices:
-            print("→ qmd-sync")
-        else:
-            raise KeyError
-    except Exception:
-        print("qmd-sync pending（Step 5 未实现），跳过")
+    # 索引同步（qmd-sync）尚未实现。明说一句，别让人以为已经同步过了。
+    print("提示：qmd 索引未同步（qmd-sync 尚未实现），需手动跑索引同步")
+
+    stale_n = sum(1 for it in todo if it.get("status") == "stale-evidence")
+    if stale_n:
+        # 部分应用比全失败更危险：退出码必须非 0，否则脚本/agent 会当成「全应用了」
+        print(f"⚠ {stale_n} 条因目标行已不存在被跳过（其余已应用）—— 建议重新跑 dream 生成新提案")
+        return 3
     return 0
 
 

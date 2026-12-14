@@ -173,8 +173,8 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 - **只要智能体自己用** → 纯目录，`amk.py init --vault <任意路径>` 就完事。
 - **需要人也在里面翻** → 走 Obsidian：[docs/09-obsidian.md](docs/09-obsidian.md)
   有完整的落地流程（库放哪、装哪两个插件、怎么接 MCP、索引两条路、以及 Obsidian 特有的
-  6 个坑：改名断指针、Linter 重排 frontmatter、"索引建了但向量是 0"、回收站差异、
-  整理任务吃掉记忆目录、国内网络两个卡点）。
+  7 个坑：改名断指针、Linter 重排 frontmatter、"索引建了但向量是 0"、"索引更新过了 ≠ 索引干净"、
+  回收站差异、整理任务吃掉记忆目录、国内网络两个卡点）。
 
 ---
 
@@ -320,7 +320,7 @@ AGENTS.md   给 agent 的 clone 后须知（装闸门 + quotepath + 怎么跑回
 ```bash
 cd tests/step7 && ./rebuild.sh && ./run-step7.sh    # step8-11 同样：先 rebuild.sh 再 run-step*.sh
 cd tests/step12 && ./run-step12.sh                  # step12 自己造 fixture，没有 rebuild.sh
-cd tests/step13 && ./run-step13.sh                  # git 闸门：八拦三放，自带临时仓库
+cd tests/step13 && ./run-step13.sh                  # git 闸门：八拦五放，自带临时仓库
 ```
 
 fixture 全是脚本现场造的临时 vault（已被 `.gitignore` 排除），仓库里只有测试脚本本身；

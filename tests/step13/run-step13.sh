@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Step 13 回归：adapters/hermes/git-hooks/pre-commit 硬闸门
-#   拦截七种情形 + 三种该放行的情形 + AMK_BYPASS 应急出口
+#   拦截八种情形 + 五种该放行的情形 + AMK_BYPASS 应急出口
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -243,7 +243,7 @@ fi
 
 echo
 if [ "$fails" -eq 0 ]; then
-  echo "✔ Step 13 全部通过（11 个闸门用例 + 4 项自动推送）"
+  echo "✔ Step 13 全部通过（13 个闸门用例 + 4 项自动推送）"
   exit 0
 else
   echo "❌ Step 13 有 $fails 项失败"
