@@ -10,15 +10,22 @@
 - **git 提交硬闸门** [`adapters/hermes/git-hooks/pre-commit`](adapters/hermes/git-hooks/pre-commit)：
   七道检查（`.dream-lock` / changelog / index / 批量 session-note / 新档案登记 / `verified` /
   凭据形态 / frontmatter 硬错误），路径与目录全部走环境变量，自带 `AMK_BYPASS=1` 应急出口。
-- `docs/05-maintenance.md`「把收尾规则变成硬闸门」：为什么软约束会静默失效、七道闸门清单、
+- **post-commit 自动推送** [`adapters/hermes/git-hooks/post-commit`](adapters/hermes/git-hooks/post-commit)：
+  变基/合并中间态不推、远端分叉时 `pull --rebase --autostash` 重试、rebase 失败回滚（本地提交绝不丢）、
+  推送失败只警告。代理与 SSL 后端可选（`AMK_PROXY_PORT` / `AMK_GIT_SSL_BACKEND`）。
+- **`AGENTS.md`**：clone 后必做三条（装 hook、`core.quotepath false`、验证真的在拦）、改动硬规则、
+  闸门拒因对照表、dream 零产出怎么读、发版步骤。给 agent 读，与人读的 README 分工。
+- `docs/05-maintenance.md`「把收尾规则变成硬闸门」：软约束为何静默失效、七道闸门清单、
   五个实施坑（`.git/hooks/` 不进版本控制、Windows `core.hooksPath` 必须原生路径、
-  `core.quotepath=false` 否则中文笔记静默漏检等）。
+  `core.quotepath=false` 否则中文笔记静默漏检等），以及「dream 零产出 ≠ 健康」。
 - 第八条铁律 **硬闸门 > 软提示**。
-- `tests/step13`：闸门回归，八拦三放共 11 个用例，自带临时仓库、不依赖外部状态。
+- `tests/step13`：11 个闸门用例（八拦三放）+ 4 项自动推送用例，自带临时仓库与 bare 远端，不依赖外部状态。
 
 ### 文档
 
-- README 目录节补 `tests/` 与「跑回归测试」说明（此前仓库里十几个测试脚本没有任何出处说明）。
+- README 补 **flat 布局**说明（此前只在 `--help` 里出现，而真实库大多是 flat）与「跑回归测试」。
+- README 目录节补 `tests/`、`AGENTS.md`。
+- `.gitignore` 显式忽略 `.dream-lock` 与 `tests/step13` 的临时仓库。
 
 ## [0.1.0] - 2026-12-14
 

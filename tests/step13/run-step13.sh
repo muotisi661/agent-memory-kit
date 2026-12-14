@@ -189,49 +189,56 @@ git add -A
 run fail "中文路径笔记同样被拦（quotepath=false 生效）" "memory docs gate"
 
 echo "════════ 11. post-commit 自动推送 ════════"
-BR="$(git symbolic-ref --short HEAD)"
-REMOTE_HEAD="$(git -C ../remote.git rev-parse --verify "refs/heads/$BR" 2>/dev/null || echo none)"
-LOCAL_HEAD="$(git rev-parse HEAD)"
-if [ "$REMOTE_HEAD" = "$LOCAL_HEAD" ]; then
+# 本段开始时 cwd 已在 work 里（第 0 节 cd 过），取绝对路径避免再套一层
+# 必须取原生路径：git.exe 不认 MSYS 的 /d/... 形式
+W_ABS="$( { pwd -W 2>/dev/null || pwd; } )"
+BR="$(git -C "$W_ABS" symbolic-ref --short HEAD)"
+remote_head() { git -C ../remote.git rev-parse --verify "refs/heads/$BR" 2>/dev/null || echo none; }
+local_head() { git -C "$W_ABS" rev-parse HEAD; }
+
+if [ "$(remote_head)" = "$(local_head)" ]; then
   echo "  PASS  baseline 提交后自动推到 origin"
 else
-  echo "  FAIL  自动推送没生效（remote=$REMOTE_HEAD local=$LOCAL_HEAD）"; fails=$((fails+1))
+  echo "  FAIL  自动推送没生效（remote=$(remote_head) local=$(local_head)）"; fails=$((fails+1))
 fi
 
 echo "  提交一次带内容的改动（非 .md，不触发闸门）"
-echo "probe" > scratch.txt && git add scratch.txt
-git commit -q -m "auto push probe"
-LOCAL_HEAD="$(git rev-parse HEAD)"
-REMOTE_HEAD="$(git -C ../remote.git rev-parse --verify "refs/heads/$BR" 2>/dev/null || echo none)"
-if [ "$REMOTE_HEAD" = "$LOCAL_HEAD" ]; then
+echo "probe" > "$W_ABS/scratch.txt"
+git -C "$W_ABS" add scratch.txt && git -C "$W_ABS" commit -q -m "auto push probe"
+if [ "$(remote_head)" = "$(local_head)" ]; then
   echo "  PASS  新提交同样自动推送"
 else
-  echo "  FAIL  新提交没推上去（remote=$REMOTE_HEAD local=$LOCAL_HEAD）"; fails=$((fails+1))
+  echo "  FAIL  新提交没推上去（remote=$(remote_head) local=$(local_head)）"; fails=$((fails+1))
 fi
 
 echo "  AMK_AUTO_PUSH=0 时不推"
-echo "probe2" >> scratch.txt && git add scratch.txt
-AMK_AUTO_PUSH=0 git commit -q -m "no push probe"
-AFTER_OFF="$(git -C ../remote.git rev-parse --verify "refs/heads/$BR" 2>/dev/null || echo none)"
-if [ "$AFTER_OFF" = "$REMOTE_HEAD" ]; then
+echo "probe2" >> "$W_ABS/scratch.txt"
+git -C "$W_ABS" add scratch.txt
+AMK_AUTO_PUSH=0 git -C "$W_ABS" commit -q -m "no push probe"
+if [ "$(remote_head)" != "$(local_head)" ]; then
   echo "  PASS  AMK_AUTO_PUSH=0 生效（远端未动）"
 else
   echo "  FAIL  AMK_AUTO_PUSH=0 无效"; fails=$((fails+1))
 fi
 
 echo "  远端分叉时 pull --rebase 后重试"
-git clone -q ../remote.git ../other 2>/dev/null
-( cd ../other && git config user.email o@example.com && git config user.name o   && git checkout -q -B "$BR" && echo other > other.txt && git add other.txt   && git commit -q -m "from other machine" && git push -q origin "$BR" )
-echo "probe3" >> scratch.txt && git add scratch.txt
-git commit -q -m "diverged probe" > ../last2.out 2>&1
-MERGED="$(git -C ../remote.git log --oneline "refs/heads/$BR" 2>/dev/null | grep -c 'from other machine')"
-LOCAL_HEAD="$(git rev-parse HEAD)"
-REMOTE_HEAD="$(git -C ../remote.git rev-parse --verify "refs/heads/$BR" 2>/dev/null || echo none)"
-if [ "$LOCAL_HEAD" = "$REMOTE_HEAD" ] && [ "$MERGED" = "1" ]; then
+rm -rf ../other
+git clone -q ../remote.git ../other
+git -C ../other config user.email o@example.com
+git -C ../other config user.name o
+git -C ../other checkout -q -B "$BR"
+echo other > ../other/other.txt
+git -C ../other add other.txt && git -C ../other commit -q -m "from other machine"
+git -C ../other push -q origin "$BR"
+echo "probe3" >> "$W_ABS/scratch.txt"
+git -C "$W_ABS" add scratch.txt
+git -C "$W_ABS" commit -q -m "diverged probe" > last2.out 2>&1
+OTHER_N="$(git -C ../remote.git log --oneline "refs/heads/$BR" 2>/dev/null | grep -c 'from other machine')"
+if [ "$(remote_head)" = "$(local_head)" ] && [ "$OTHER_N" = "1" ]; then
   echo "  PASS  分叉后 rebase 并推送成功（两边的提交都在远端）"
 else
-  echo "  FAIL  分叉处理失败（remote=$REMOTE_HEAD local=$LOCAL_HEAD other_commits=$MERGED）"
-  sed 's/^/        /' ../last2.out | tail -8; fails=$((fails+1))
+  echo "  FAIL  分叉处理失败（remote=$(remote_head) local=$(local_head) other=$OTHER_N）"
+  sed 's/^/        /' last2.out 2>/dev/null | tail -8; fails=$((fails+1))
 fi
 
 echo

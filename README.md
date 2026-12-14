@@ -132,6 +132,31 @@ memory-root/
 然后把记忆协议贴进 Hermes 的 `SOUL.md`，详见 [docs/07-adapters.md](docs/07-adapters.md)。
 现成的片段：**[adapters/hermes/SOUL-记忆协议.md](adapters/hermes/SOUL-记忆协议.md)**
 
+### 两种目录布局：nested 与 flat
+
+`init` 默认生成上面那种 **nested**（`kernel/` + `memory/`，适合给 agent 独占的独立记忆库）。
+
+如果你的记忆库只是 Obsidian 库里的一个子目录，目录名本身就是分类桶，用 **flat** 更省事：
+
+```
+<vault>/
+├── agent-memory/
+│   ├── facts/  procedures/  session-notes/  user-profiles/
+│   ├── changelog.md
+│   └── index.md
+└── …（笔记库的其余内容）
+```
+
+flat 布局下 `lint` / `stats` 要显式带 `--layout flat`，L0 指向宿主自己的 MEMORY.md：
+
+```bash
+amk.py lint  --vault "$HOME/Obsidian Vault" --layout flat
+amk.py stats --vault "$HOME/Obsidian Vault" --layout flat --l0-path "$HOME/.config/hermes/memories/MEMORY.md"
+```
+
+忘了带 `--layout flat` 时，`lint` 会按 nested 去找 `kernel/KERNEL.md`，报「L0 缺失」——
+不是库坏了，是布局参数没给。
+
 ---
 
 ## 存储层：两种形态，方法一样
@@ -287,6 +312,7 @@ scripts/    amk.py 单文件 CLI
 adapters/   Hermes desktop 接入片段：SOUL 协议、cron 提示词、L0 示例；git-hooks/ 提交硬闸门
 examples/   脱敏样例 vault，可直接 lint 跑通；patches/ 下有认知墓碑（Dead Ends）参考补丁
 tests/      回归测试 step7-13：dream 端到端 / verify 只读性 / 语义层落点页 / AUTO 统计块 / stamp / auto-stub 防增殖 / git 硬闸门
+AGENTS.md   给 agent 的 clone 后须知（装闸门 + quotepath + 怎么跑回归），人读 README 就够
 ```
 
 ### 跑回归测试

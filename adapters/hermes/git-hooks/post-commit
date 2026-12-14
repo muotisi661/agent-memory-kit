@@ -17,7 +17,7 @@
 #   AMK_AUTO_PUSH_DEBUG=1 git commit -m "..."  # 打印分支、代理模式、push 结果
 #
 # 代理（可选）：默认不设代理，直接 push。
-#   AMK_PROXY_PORT=7890  → 先探 127.0.0.1:7890：通就用它，不通就清空 HTTP(S)_PROXY 走直连。
+#   AMK_PROXY_PORT=<端口>  → 先探 127.0.0.1:<端口>：通就用它，不通就清空 HTTP(S)_PROXY 走直连。
 #   为什么不在探不到时硬塞 -c http.proxy= —— 环境变量仍会被 git 的 curl 读到，必须一起 unset。
 #   AMK_GIT_SSL_BACKEND=openssl → 给每条 git 命令加 -c http.sslBackend=openssl。
 #   某些 Windows 环境用默认 schannel 后端走代理会握手失败，换 openssl 后端即可；Linux/macOS 不需要。

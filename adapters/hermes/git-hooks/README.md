@@ -37,6 +37,43 @@ chmod +x .git/hooks/pre-commit           # Linux/macOS 必须；Windows 可跳�
 > ⚠️ **`.git/hooks/` 不入版本控制** —— clone 别人的库后必须重跑一次安装命令。
 > 用 ① 的话，hook 脚本本身在仓库里，安装只需要一条 `git config`。
 
+## post-commit：提交后自动推送
+
+和 `pre-commit` 配对：`pre-commit` 保证「提交的内容对」，`post-commit` 保证「提交真的上云了」。
+记忆库最怕的不是写错，而是写对了却只躺在本地 —— 换机、磁盘坏、误删目录，一次全没。
+
+```bash
+# 同一个 hooksPath 目录，装了 pre-commit 就已经生效了
+chmod +x adapters/hermes/git-hooks/post-commit   # Linux/macOS 需要
+
+# 关闭
+git config --local amk.autoPush false      # 本仓库永久关
+AMK_AUTO_PUSH=0 git commit -m "..."        # 单次关
+
+# 排障
+AMK_AUTO_PUSH_DEBUG=1 git commit -m "..."  # 打印分支、代理模式、push 结果
+```
+
+它做的事，以及为什么每条都在：
+
+| 行为 | 理由 |
+|---|---|
+| 变基 / 合并中间态、detached HEAD 不推 | 此时 HEAD 不是完整状态，推上去等于推半成品 |
+| 远端有新提交（`non-fast-forward`）时 `pull --rebase --autostash` 后重试 | 两台机器 / 两个 agent 同时写同一库是常态；不处理就永远推不上去 |
+| rebase 失败 → `rebase --abort` 回滚 | **本地提交绝不丢**：宁可这次不推，也不能把历史搞坏 |
+| 推送失败只打印警告、不阻断其他操作 | hook 已提交完成，选错失败语义只会让人删 hook |
+| `AMK_AUTO_PUSH_ACTIVE=1` 防递归 | hook 里的 `git pull/push` 自身不会再触发一遍 |
+| 代理可选探测（`AMK_PROXY_PORT`） | 代理端口有没有开是环境问题；探不到就 unset 环境变量走直连，别硬塞失效的 proxy |
+
+两个 Windows 专属参数：
+
+```bash
+export AMK_PROXY_PORT=<你的本地代理端口>   # 装了代理才设；不设=直连（Clash 系常见默认端口）
+export AMK_GIT_SSL_BACKEND=openssl        # 默认 schannel 走代理握手失败时换 openssl 后端
+```
+
+Linux / macOS 两个都不用设。
+
 ## 验证它真的在工作
 
 别只看「装完了」，要看到它**拒绝**一次：
