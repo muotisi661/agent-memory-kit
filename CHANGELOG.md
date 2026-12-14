@@ -3,7 +3,7 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考
 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
-## [Unreleased]
+## [0.1.2] - 2026-12-14
 
 ### 修复
 
@@ -123,5 +123,6 @@
 发布版所有文档、示例 vault、fixture 与脚本默认值均使用占位符或虚构值；
 真实用户名、盘符路径、本机端口与库规模不入库。`.gitignore` 默认拒绝凭据与私钥。
 
+[0.1.2]: https://github.com/muotisi661/agent-memory-kit/releases/tag/v0.1.2
 [0.1.1]: https://github.com/muotisi661/agent-memory-kit/releases/tag/v0.1.1
 [0.1.0]: https://github.com/muotisi661/agent-memory-kit/releases/tag/v0.1.0
