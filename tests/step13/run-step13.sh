@@ -10,6 +10,7 @@ HOOKDIR="$TOP/adapters/hermes/git-hooks"
 AMK="$TOP/scripts/amk.py"
 export AMK_CLI="$AMK"
 W="work"
+OUTF="${TMPDIR:-/tmp}/amk-step13-last.out"   # 中间输出放临时目录，别落进仓库
 
 rm -rf "$W"
 mkdir -p "$W/agent-memory/facts" "$W/agent-memory/session-notes" "$W/references"
@@ -67,13 +68,13 @@ fails=0
 run() {   # run <fail|pass> <描述> [输出关键字] [环境变量赋值]
   local want="$1" desc="$2" key="${3:-}" envp="${4:-}"
   local out rc ok=0
-  env $envp git commit -q -m "case: $desc" > ../last.out 2>&1
+  env $envp git commit -q -m "case: $desc" > "$OUTF" 2>&1
   rc=$?
-  out="$(cat ../last.out)"
+  out="$(cat "$OUTF")"
   if [ "$want" = "fail" ]; then
     [ $rc -ne 0 ] || { echo "  FAIL  $desc（本应被拒绝，却提交成功）"; fails=$((fails+1)); }
     if [ $rc -ne 0 ] && [ -n "$key" ] && ! printf '%s' "$out" | grep -q "$key"; then
-      echo "  FAIL  $desc（被拒但不是预期闸门，缺关键字: $key）"; sed 's/^/        /' ../last.out | head -8; fails=$((fails+1))
+      echo "  FAIL  $desc（被拒但不是预期闸门，缺关键字: $key）"; sed 's/^/        /' "$OUTF" | head -8; fails=$((fails+1))
     elif [ $rc -ne 0 ]; then
       echo "  PASS  $desc（被拒绝）"
     fi
@@ -81,7 +82,7 @@ run() {   # run <fail|pass> <描述> [输出关键字] [环境变量赋值]
     if [ $rc -eq 0 ]; then
       echo "  PASS  $desc（放行）"
     else
-      echo "  FAIL  $desc（本应放行，却被拒绝）"; sed 's/^/        /' ../last.out | head -8; fails=$((fails+1))
+      echo "  FAIL  $desc（本应放行，却被拒绝）"; sed 's/^/        /' "$OUTF" | head -8; fails=$((fails+1))
     fi
   fi
   # 回到 baseline：丢弃改动、未跟踪文件与索引状态
