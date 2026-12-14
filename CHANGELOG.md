@@ -3,7 +3,19 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考
 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
-## [Unreleased]
+## [0.1.1] - 2026-12-14
+
+### 修复
+
+- **dream-apply 路径穿越**：提案里的 `path` / `target` 直接 `resolve()` 后 `os.replace`，
+  没有包含性检查 —— 提案内容来自模型判断（`dream-semantic --llm-page` 让模型整篇写），
+  一份被污染的 manifest 里的 `../` 能写到 vault 之外。新增 `_inside_vault()` 钉死路径，
+  `tests/step7` 加三条断言。
+- **写文件行尾不一致**：只有 `stamp` 保留原行尾，`dream-apply` 的编辑分支与 `refresh-index --write`
+  在 Windows 上把 LF 写成 CRLF（改一个字段显示成全文 diff），而 `create_file` 又强制 LF。
+  现在统一：编辑保留原行尾、新建写 LF。
+- `tests/step13` 自身三处缺陷：第 11 节依赖 cwd、`pwd` 未取原生路径（git.exe 不认 `/d/...`）、
+  中间输出落进仓库。
 
 ### 新增
 
@@ -86,4 +98,5 @@
 发布版所有文档、示例 vault、fixture 与脚本默认值均使用占位符或虚构值；
 真实用户名、盘符路径、本机端口与库规模不入库。`.gitignore` 默认拒绝凭据与私钥。
 
+[0.1.1]: https://github.com/muotisi661/agent-memory-kit/releases/tag/v0.1.1
 [0.1.0]: https://github.com/muotisi661/agent-memory-kit/releases/tag/v0.1.0
