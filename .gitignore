@@ -58,3 +58,6 @@ id_rsa
 state.db
 .cache/
 dream-output/
+tests/step13/remote.git/
+tests/step13/other/
+tests/step13/last2.out

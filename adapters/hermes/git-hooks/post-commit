@@ -1,0 +1,96 @@
+#!/bin/sh
+# ───────────────────────────────────────────────────────────────────────────
+# agent-memory-kit · post-commit 自动推送
+#
+# 与 pre-commit 配对使用：pre-commit 保证「提交的内容是对的」，post-commit 保证
+# 「提交真的上云了」。记忆库最怕的不是写错，而是写对了却只躺在本地 —— 换机、磁盘坏、
+# 误删目录，一次就全没了。
+#
+# 安装：
+#   git config core.hooksPath adapters/hermes/git-hooks     # 与 pre-commit 同一个目录
+#   chmod +x adapters/hermes/git-hooks/post-commit          # Linux/macOS 需要
+#
+# 关闭：
+#   git config --local amk.autoPush false     # 本仓库永久关
+#   AMK_AUTO_PUSH=0 git commit -m "..."       # 单次关
+# 排障：
+#   AMK_AUTO_PUSH_DEBUG=1 git commit -m "..."  # 打印分支、代理模式、push 结果
+#
+# 代理（可选）：默认不设代理，直接 push。
+#   AMK_PROXY_PORT=7890  → 先探 127.0.0.1:7890：通就用它，不通就清空 HTTP(S)_PROXY 走直连。
+#   为什么不在探不到时硬塞 -c http.proxy= —— 环境变量仍会被 git 的 curl 读到，必须一起 unset。
+#   AMK_GIT_SSL_BACKEND=openssl → 给每条 git 命令加 -c http.sslBackend=openssl。
+#   某些 Windows 环境用默认 schannel 后端走代理会握手失败，换 openssl 后端即可；Linux/macOS 不需要。
+# ───────────────────────────────────────────────────────────────────────────
+set -u
+
+[ "${AMK_AUTO_PUSH_ACTIVE:-}" = "1" ] && exit 0          # 防递归（hook 内的 git 操作会再次触发）
+[ "${AMK_AUTO_PUSH:-}" = "0" ] && exit 0
+case "$(git config --local --get amk.autoPush 2>/dev/null)" in
+  false|no|0) exit 0 ;;
+esac
+
+debug() { [ -n "${AMK_AUTO_PUSH_DEBUG:-}" ] && echo "[post-commit] $*"; }
+
+TOP="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+cd "$TOP" || exit 0
+
+# 变基 / 合并中间态、detached HEAD 都不推 —— 此时 HEAD 不是完整状态
+for d in rebase-merge rebase-apply MERGE_HEAD; do
+  p="$(git rev-parse --git-path "$d" 2>/dev/null)"
+  [ -n "$p" ] && [ -e "$p" ] && { debug "skip: $d in progress"; exit 0; }
+done
+BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null)" || exit 0
+git remote get-url origin >/dev/null 2>&1 || { debug "no origin"; exit 0; }
+
+# 代理模式自适应
+GIT_ARGS=""
+if [ -n "${AMK_PROXY_PORT:-}" ]; then
+  if (echo >"/dev/tcp/127.0.0.1/${AMK_PROXY_PORT}") 2>/dev/null; then
+    GIT_ARGS="-c http.proxy=http://127.0.0.1:${AMK_PROXY_PORT} -c https.proxy=http://127.0.0.1:${AMK_PROXY_PORT}"
+    PROXY_MODE="proxy 127.0.0.1:${AMK_PROXY_PORT}"
+  else
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+    GIT_ARGS="-c http.proxy= -c https.proxy="
+    PROXY_MODE="direct (env proxy unset)"
+  fi
+else
+  PROXY_MODE="direct (no proxy configured)"
+fi
+[ -n "${AMK_GIT_SSL_BACKEND:-}" ] && GIT_ARGS="$GIT_ARGS -c http.sslBackend=${AMK_GIT_SSL_BACKEND}"
+
+UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"
+
+push() {
+  if [ -z "$UPSTREAM" ]; then
+    AMK_AUTO_PUSH_ACTIVE=1 timeout 90 git $GIT_ARGS push -u origin "$BRANCH" 2>&1
+  else
+    AMK_AUTO_PUSH_ACTIVE=1 timeout 90 git $GIT_ARGS push origin "$BRANCH" 2>&1
+  fi
+}
+
+debug "branch=$BRANCH upstream=${UPSTREAM:-<none>} mode=$PROXY_MODE"
+OUT="$(push)"; RC=$?
+
+if [ $RC -ne 0 ] && printf '%s' "$OUT" | grep -qiE 'non-fast-forward|fetch first|rejected'; then
+  # 远端有新提交（另一台机器 / 另一个 agent）：rebase 后重试，失败则回滚，本地提交绝不丢
+  debug "diverged, trying pull --rebase"
+  if AMK_AUTO_PUSH_ACTIVE=1 timeout 120 git $GIT_ARGS pull --rebase --autostash origin "$BRANCH" >/dev/null 2>&1; then
+    OUT="$(push)"; RC=$?
+  else
+    AMK_AUTO_PUSH_ACTIVE=1 git rebase --abort >/dev/null 2>&1
+    OUT="pull --rebase 失败，已回滚本地状态。请手动处理分支分叉后 push。"
+    RC=1
+  fi
+fi
+
+if [ $RC -eq 0 ]; then
+  debug "pushed: $(printf '%s' "$OUT" | tail -2 | tr '\n' ' ')"
+else
+  echo ""
+  echo "⚠ 自动推送失败（本地提交已保留，不影响历史）："
+  printf '%s\n' "$OUT" | sed 's/^/   /' | tail -6
+  echo ""
+fi
+
+exit 0
