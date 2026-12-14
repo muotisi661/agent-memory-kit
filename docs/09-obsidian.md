@@ -143,7 +143,7 @@ hermes mcp test obsidian
 
 配置本地嵌入（不花钱、不上传）：
 
-1. 装 Ollama，拉嵌入模型：`ollama pull nomic-embed-text`（约 274MB，国内可能 SSL 失败，见坑 6）
+1. 装 Ollama，拉嵌入模型：`ollama pull nomic-embed-text`（约 274MB，国内可能 SSL 失败，见坑 7）
 2. **关键**：Smart Connections 有两个配置文件，`smart_env.json` 覆盖 `data.json`：
 
 ```jsonc
@@ -268,7 +268,7 @@ qmd query "一个只有语义相关、字面不匹配的查询"   # 能命中才
 
 Smart Connections 同理，抽查 `.smart-env/multi/*.ajson` 里的 `vec` 是否非空、维度是否为 768。
 
-### 坑 3.5 · 索引"更新过了"≠ 索引是干净的
+### 坑 4 · 索引"更新过了"≠ 索引是干净的
 
 `qmd update` 只保证**文档表**跟上了磁盘，向量表里还留着上一版内容切出来的 chunk —— 也就是孤儿向量。
 它们不在任何文档下，但向量检索取候选时**不 JOIN 文档表**（sqlite-vec 的 JOIN 会永久挂死），
@@ -282,7 +282,7 @@ Smart Connections 同理，抽查 `.smart-env/multi/*.ajson` 里的 `vec` 是否
 
 ---
 
-### 坑 4 · Obsidian 的删除进回收站，智能体的删除是永久的
+### 坑 5 · Obsidian 的删除进回收站，智能体的删除是永久的
 
 | 操作方 | 删除行为 |
 |---|---|
@@ -291,7 +291,7 @@ Smart Connections 同理，抽查 `.smart-env/multi/*.ajson` 里的 `vec` 是否
 
 **处理**：智能体侧删除前必须 `ls` 确认路径，且优先用 `amk.py archive`（移到 `archive/YYYY-MM/`）而不是删。
 
-### 坑 5 · 自动整理任务会吃掉 memory-root
+### 坑 6 · 自动整理任务会吃掉 memory-root
 
 这是本 kit `docs/06` 里最贵的一条教训，在 Obsidian 场景下更容易踩：vault 里本来就有一堆笔记，一个"帮你分类去重"的定时任务看不出 `memory-root/` 和普通笔记的区别，会把记忆文件搬进 `wiki/entities/` 之类的目录。
 
@@ -309,7 +309,7 @@ Smart Connections 同理，抽查 `.smart-env/multi/*.ajson` 里的 `vec` 是否
 
 再加一层保险：vault 进 git，出事 `git checkout`。
 
-### 坑 6 · 国内网络的两个卡点
+### 坑 7 · 国内网络的两个卡点
 
 | 卡点 | 症状 | 解法 |
 |---|---|---|

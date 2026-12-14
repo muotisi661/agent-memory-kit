@@ -3,6 +3,17 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考
 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- `stamp --files` 传 `../` 或库外绝对路径时会直接改库外文件 → 现在过 `_inside_vault()`，越界即跳过并提示。
+
+### 文档
+
+- `docs/09` 坑编号连续化：原「坑 3.5」改为坑 4，其余顺延为 5/6/7（此前是 1/2/3/3.5/4/5/6 七段，
+  与 README「7 个坑」的取数口径对不上）。
+
 ## [0.1.1] - 2026-12-14
 
 ### 修复
@@ -29,7 +40,7 @@
 - `lint` 全库 `rglob` 从三次降到一次；删掉从未使用的 `n_ok` 变量；
   frontmatter 重复 key 检测的两份复制实现抽成 `dup_frontmatter_keys()`。
 - 文档计数按实测校正：闸门 **8 道**（门 0-7）、`tests/step13` **13 个闸门用例（八拦五放）+ 4 项自动推送**、
-  Obsidian 特有坑 **7 个**（docs/09 的「坑 3.5」此前没进 README 清单）。
+  Obsidian 特有坑 **7 个**，且 docs/09 的编号改成连续的坑 1-7（此前是 1/2/3/3.5/4/5/6）。
 
 ### 新增
 

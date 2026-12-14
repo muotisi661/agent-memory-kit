@@ -3066,7 +3066,11 @@ def stamp_file(p: Path, by: str, model: str = None, day: str = None, dry: bool =
 def _stamp_targets(vault: Path, files_arg: str):
     targets = []
     for f in [x.strip() for x in (files_arg or "").split(",") if x.strip()]:
-        p = (vault / f).resolve()
+        try:
+            p = _inside_vault(vault, f)   # --files 传 ../ 或绝对路径时拦住，别改库外文件
+        except RuntimeError as e:
+            print(f"跳过：{e}", file=sys.stderr)
+            continue
         if p.is_dir():
             targets += sorted(p.rglob("*.md"))
         else:
