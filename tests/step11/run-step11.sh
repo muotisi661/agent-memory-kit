@@ -24,7 +24,9 @@ python "$AMK" stamp --vault "$V" --files wiki --by dream-semantic --model qwen-f
 
 python - <<'PY'
 import re, sys
+from datetime import date
 from pathlib import Path
+TODAY = date.today().isoformat()   # stamp 写当天日期；写死日期会让测试隔天必红
 W = Path("vault/wiki")
 fails = []
 def ck(c, m):
@@ -32,13 +34,13 @@ def ck(c, m):
     if not c: fails.append(m)
 
 a = (W / "a.md").read_text(encoding="utf-8")
-ck("updated: 2026-12-08" in a and "updated_by: dream-semantic" in a and "model: qwen-flash" in a,
+ck(f"updated: {TODAY}" in a and "updated_by: dream-semantic" in a and "model: qwen-flash" in a,
    "a：三个字段都追加了")
 ck(a.index("tags:") < a.index("date:") < a.index("updated:"), "a：原字段顺序保留，新键追加在末尾")
 
 b = (W / "b.md").read_text(encoding="utf-8")
 ck(b.count("updated:") == 1, f"b：updated 只有一行（实际 {b.count('updated:')}）")
-ck("updated: 2026-12-08" in b and "updated: 2026-01-01" not in b, "b：旧 updated 被替换")
+ck(f"updated: {TODAY}" in b and "updated: 2026-01-01" not in b, "b：旧 updated 被替换")
 ck("updated_by: agent" not in b, "b：旧 updated_by 被替换")
 ck("model: deepseek-flash" not in b and "model: qwen-flash" in b, "b：旧 model 被替换")
 

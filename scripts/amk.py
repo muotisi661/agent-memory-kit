@@ -4,7 +4,8 @@
 amk.py — Agent Memory Kit 命令行工具
 
 单文件、零第三方依赖、Python 3.9+。
-命令：init / lint / boot / promote / stats / archive
+命令：init / lint / fmcheck / boot / promote / stats / archive / audit-entities /
+      dream / dream-apply / dream-status / dream-semantic / verify / stamp / refresh-index
 
 设计原则：所有操作都是幂等的，任何会改动文件的操作都支持 --dry-run。
 """
@@ -23,6 +24,8 @@ import subprocess
 import sys
 from datetime import date, datetime
 from pathlib import Path
+
+__version__ = "0.1.0"
 
 # ---------------------------------------------------------------- 常量
 
@@ -1747,7 +1750,7 @@ def default_subject(note_stem: str):
 def extract_claims(body: str, note_stem: str = None):
     """返回 [{key, value, line, raw, subject}]。只收数值型声明。
 
-    subject 是硬要求：没有主语的 claim（如「检查端口 3001 是否开放」）不参与判定 ——
+    subject 是硬要求：没有主语的 claim（如「检查端口 18001 是否开放」）不参与判定 ——
     实测这条规则漏掉的代价是 5 条全错的 contradicted（<PORT> vs GitHub 的 443、
     <PORT> vs 另一个 MCP 服务的 <OTHER_PORT>），正是「看似有据可查、实则张冠李戴」。
     """
@@ -2487,8 +2490,8 @@ def sem_llm_config(args):
         cfg = default_config_path()
         txt = read_text(cfg) if cfg.exists() else ""
         if not base:
-            m = re.search(r"base_url:\s*[\"']?(http://[^\s\"']*3001[^\s\"']*)", txt)
-            base = m.group(1) if m else "http://127.0.0.1:3001/v1"
+            m = re.search(r"base_url:\s*[\"']?(http://(?:127\.0\.0\.1|localhost)[^\s\"']*)", txt)
+            base = m.group(1) if m else "http://127.0.0.1:8000/v1"
         if not key:
             m = re.search(r"api_key:\s*[\"']?(freellmapi-[0-9a-f]+)", txt)
             key = m.group(1) if m else ""
@@ -3630,6 +3633,7 @@ def build_parser():
         prog="amk",
         description="Agent Memory Kit — 四层本地记忆系统工具",
     )
+    p.add_argument("--version", action="version", version=f"amk {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add_vault(sp):

@@ -160,6 +160,7 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 |---|---|
 | `amk.py init --vault PATH` | 初始化四层结构 + 模板（幂等，不覆盖已有文件） |
 | `amk.py lint --vault PATH` | 体检：frontmatter、标签、死链、空壳、空向量、L0 占用率；`--fix` 安全修 frontmatter |
+| `amk.py fmcheck --vault PATH` | frontmatter 硬错误专项：重复 key、块未闭合、`tags` 不是列表或含非法字符；比 `lint` 更严，适合 CI 或 `--fix` 后复验 |
 | `amk.py boot --vault PATH` | 生成可直接注入的上下文包（L0 全文 + 索引清单） |
 | `amk.py promote --vault PATH` | 把过长的 L0 条目下沉到 L1，替换成指针（`--dry-run` 预览） |
 | `amk.py stats --vault PATH` | 各层文件数 / 字符数 / 占用率 / 最近更新 |
@@ -292,3 +293,5 @@ examples/   脱敏样例 vault，可直接 lint 跑通；patches/ 下有认知�
 ## License
 
 MIT。方法随便用。唯一需要按自己习惯调的是升降级阈值（`docs/03` 文末有推荐值）。
+
+版本变更见 [CHANGELOG.md](CHANGELOG.md)。

@@ -81,6 +81,7 @@
 
 ```bash
 python scripts/amk.py lint --vault ~/my-vault --fix
+python scripts/amk.py fmcheck --vault ~/my-vault   # 硬错误复验：重复 key / 块未闭合 / tags 非法（CI 友好，非 0 退出）
 python scripts/amk.py refresh-index --vault ~/my-vault --write   # README/index 的统计数字现算回写
 qmd update && qmd embed && qmd cleanup   # 可能几分钟,放后台
 ```

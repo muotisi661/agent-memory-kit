@@ -1,0 +1,65 @@
+# 变更日志
+
+本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考
+[Keep a Changelog](https://keepachangelog.com/zh-CN/)。
+
+## [0.1.0] - 2026-12-14
+
+首个公开版本：一套可落地的方法论文档 + 一个单文件、零第三方依赖的 CLI。
+
+### 方法论（docs/01–10）
+
+- **架构**：L0 内核（每次注入，≤2200 字符）/ L1 知识库 / L2 语义索引 / L3 归档 的四层模型，
+  以及层间流动的四条触发规则。
+- **写入协议**：什么该记、记到哪一层、怎么起名、frontmatter 怎么写；「三闸门」判定上升。
+- **升降级**：L0 占用 >85% 时的下沉流程，含保护词白名单（含「必须 / 禁止 / 安全 / 删除」等
+  保护词且不超过 200 字的条目绝不下沉）。
+- **启动协议**：会话启动注入什么、什么时候才该向用户复述记忆、启动自检清单。
+- **维护**：五个定时任务的抽象版（会话同步 / 整理 / 占用率监控 / 深度体检 / dreaming 提案），
+  以及白名单保护目录。
+- **反模式 16 条**：易腐值写死、索引「成功」但向量为空、同一件事存两份、状态写进记忆导致重做等。
+- **接入与迁移**：Hermes desktop 适配、从零迁移、Obsidian 落地流程（含 6 个特有坑）。
+- **Dead Ends（认知墓碑）**：记录「试过且失败」的路线，附参考补丁。
+
+### CLI（`scripts/amk.py`，15 个子命令）
+
+| 命令 | 作用 |
+|---|---|
+| `init` | 初始化四层结构 + 模板（幂等，不覆盖已有文件） |
+| `lint` | 体检：frontmatter、标签、死链、空壳、空向量、L0 占用率；`--fix` 安全修 frontmatter |
+| `fmcheck` | frontmatter 硬错误专项：重复 key、块未闭合、`tags` 非法；比 `lint` 更严，适合 CI |
+| `boot` | 生成可直接注入的启动上下文包（L0 全文 + 索引清单，可带检索词） |
+| `promote` | 把过长的 L0 条目下沉到 L1，替换成指针（支持 `--dry-run`） |
+| `stats` | 各层文件数 / 字符数 / 占用率 / 最近更新 |
+| `archive` | 一次性内容归档到 `archive/YYYY-MM/` |
+| `audit-entities` | 实体抽取审计：每篇 fact 的实体 → `state.db` 命中的 top 会话 |
+| `dream` | 离线纠错：历史会话里的对立值 → 提案（只写 `dream-output/`，不碰 L1） |
+| `dream-apply` | 应用提案（默认 dry-run，校验 sha256，`--only` 可选条） |
+| `dream-status` | 提案 pending/applied 状态 + 锁 + 最新 runtime 摘要 |
+| `dream-semantic` | 语义层 dreaming：断链补缺口 + 目录 wiki 索引（模型只做判断，正文提取式） |
+| `verify` | 状态实测：路径 / 命令 / 端口 / 配置此刻是否成立 → `runtime-<date>.md` |
+| `stamp` | 把 `updated` / `updated_by` / `model` 写进 frontmatter（替换式，绝不追加） |
+| `refresh-index` | 现算统计数字并刷新 `README.md` / `index.md` 的 AUTO 标记块 |
+
+### 安全设计
+
+- **写 L1 只有一条路径**：`dream-apply` 且必须 `--yes`，逐条 sha256 校验；`dream` / `verify` /
+  `dream-semantic` 一律只读。
+- **模型只做判断，不写正文**：`dream-semantic` 的新页正文是库内原文摘录；
+  `--llm-page` 让模型整篇写时过五道校验（frontmatter 非空 / tags 全小写 / 有 H1 / 回链存在 / 不自链接）。
+- **落点页不能自我增殖**：`auto-stub` 页不计入断链引用数，也不当摘录素材。
+- **`verify` 的命令白名单写死在代码里**，笔记正文只提供参数，不执行笔记里的任何字符串。
+- **`verify` 从不刷新 `verified`**：实测只证明单个值今天对。
+
+### 测试
+
+- `tests/step7`–`step12`：dream 端到端（提案只读 → 审核 → apply → 二次 apply 拒绝）、
+  verify 只读性、语义层落点页、AUTO 统计块幂等、stamp 追加/替换/CRLF/空值修复、
+  auto-stub 防增殖。全部 fixture 可 `rebuild.sh` 重建。
+
+### 脱敏
+
+发布版所有文档、示例 vault、fixture 与脚本默认值均使用占位符或虚构值；
+真实用户名、盘符路径、本机端口与库规模不入库。`.gitignore` 默认拒绝凭据与私钥。
+
+[0.1.0]: https://github.com/muotisi661/agent-memory-kit/releases/tag/v0.1.0

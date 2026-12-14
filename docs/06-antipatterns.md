@@ -103,7 +103,7 @@ grep 'load_failed' .smart-env/event_logs/* 2>/dev/null | head
 
 | 不要写 | 改成写 |
 |---|---|
-| `端口: 3001` | `端口见 server/.env，实测 curl -s localhost:$PORT/v1/models` |
+| `端口: 18001` | `端口见 server/.env，实测 curl -s localhost:$PORT/v1/models` |
 | `密码: xxx` | `凭据在系统钥匙串/银行级加密库，通过工具调用获取` |
 | `版本: v4.1.3` | `版本查 `npm ls obsidian-local-rest-api`` |
 | `路径: ~/Obsidian Vault` | 路径可以写 —— 但加 `verified: 2026-10-16` |
@@ -112,9 +112,9 @@ grep 'load_failed' .smart-env/event_logs/* 2>/dev/null | head
 **不要**写成：
 
 ```markdown
-端口：3001
-UPDATE: 其实是 3000
-UPDATE2: 2026-07 又改回 3001 了
+端口：18001
+UPDATE: 其实是 18000
+UPDATE2: 2026-07 又改回 18001 了
 ```
 
 下一个会话会在这里迷失。正确做法是只保留当前真实值 + 验证日期。
@@ -158,7 +158,7 @@ UPDATE2: 2026-07 又改回 3001 了
 ## 2026-10-16
 - L0 下沉 3 条到 facts/（占用 92% → 61%）
 - 合并 freellmapi 三份重复配置为一份
-- 修正端口记录：3000 → 3001（实测确认）
+- 修正端口记录：18000 → 18001（实测确认）
 ```
 
 ---
