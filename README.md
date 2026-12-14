@@ -285,7 +285,18 @@ docs/       方法论 01-10（架构/写入/升降级/启动/维护/反模式/�
 scripts/    amk.py 单文件 CLI
 adapters/   Hermes desktop 接入片段：SOUL 协议、cron 提示词、L0 示例
 examples/   脱敏样例 vault，可直接 lint 跑通；patches/ 下有认知墓碑（Dead Ends）参考补丁
+tests/      回归测试 step7-12：dream 端到端 / verify 只读性 / 语义层落点页 / AUTO 统计块 / stamp / auto-stub 防增殖
 ```
+
+### 跑回归测试
+
+```bash
+cd tests/step7 && ./rebuild.sh && ./run-step7.sh    # step8-11 同样：先 rebuild.sh 再 run-step*.sh
+cd tests/step12 && ./run-step12.sh                  # step12 自己造 fixture，没有 rebuild.sh
+```
+
+fixture 全是脚本现场造的临时 vault（已被 `.gitignore` 排除），仓库里只有测试脚本本身；
+`step9` 带 `fake_gateway.py`，跑语义层不需要真模型。
 
 建议阅读顺序：`README` → `docs/01` → `docs/03` → `docs/02` → `docs/07`
 →（选了 Obsidian 的话）`docs/09` →（长会话场景）`docs/10` → 其余按需。
