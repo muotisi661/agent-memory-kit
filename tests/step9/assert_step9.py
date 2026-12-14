@@ -50,6 +50,15 @@ print("== gap：新建页（提取式） ==")
 dk = [c for c in creates if c.get("link_target") == "Docker"]
 ck(len(dk) == 1 and "## 库内出现" in dk[0]["create_file"]["content"],
    "[[Docker]] 无同名页 → 建提取式落点页")
+
+# 素材纯净度：导航行 / 元讨论行不是素材（真库踩过：落点页正文变成「按规范不要建这一页」）
+trap = [i for i in items if i.get("link_target") == "素材陷阱"]
+ck(len(trap) == 1 and trap[0]["action"] == "keep", "导航行与元讨论行不算素材 → [[素材陷阱]] keep")
+ck(trap and "只有 1 处" in str(trap[0].get("reason")),
+   f"只收了标题节首句 1 条实质素材（reason: {trap[0].get('reason') if trap else 'N/A'}）")
+stub_text = "".join(c["create_file"]["content"] for c in creates if c.get("create_file"))
+ck("把查询拆成多路并发调度的一层" not in stub_text, "「## 🔗 相关页面」下的导航列表项没进任何落点页")
+ck("不为消死链批量建空壳页" not in stub_text, "元讨论行（讨论该不该建页）没进任何落点页")
 vc = [c for c in creates if c.get("link_target") == "虚拟化技术"]
 ck(len(vc) == 1, "引用 3 次的 [[虚拟化技术]] 产出新建提案")
 if vc:

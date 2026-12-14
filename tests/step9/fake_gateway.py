@@ -80,6 +80,8 @@ def handle(system: str, user: str) -> dict:
         return {"action": "create", "target": "", "confidence": 0.8, "reason": "通用概念无页"}
     if tgt == "短页概念":
         return {"action": "create", "target": "", "confidence": 0.8, "reason": "试生成短页"}
+    if tgt == "素材陷阱":
+        return {"action": "create", "target": "", "confidence": 0.8, "reason": "通用概念无页"}
     return {"action": "keep", "target": "", "confidence": 0.5, "reason": "概念占位"}
 
 

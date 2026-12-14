@@ -2680,13 +2680,42 @@ def sem_validate_page(content: str, own_title: str, stems):
 
 SEM_META_STEMS = {"changelog", "log", "index", "_index", "readme", "readme.md"}
 
+# 导航型小节标题：这些小节整段是「指向」而非「解释」，一律不当素材
+SEM_NAV_SECTIONS = ("相关", "关联", "参见", "延伸", "参考", "索引", "目录", "导航", "本页")
+# 元讨论行：讨论「这个链接该不该建页」而不是解释概念本身
+SEM_META_LINE = re.compile(r"空壳页|死链|未解析链接|占位页|待写.{0,8}状态|批量建")
+
+
+def sem_nav_heading(line: str) -> bool:
+    """判断标题是否属于导航型小节（## 🔗 相关页面 / ## 参考 / ## 索引…）。
+
+    判据必须收紧到「短标题」，不能只要含导航词就算 —— 实测 `## 3. 索引参数怎么调（最常踩的坑）`
+    会被「包含 索引」误判成导航小节，把 `1. **HNSW 的 M 与 ef_construction**…` 这类真材实料整节吞掉。
+    所以：剥掉编号与 emoji 前缀后，要么恰好是导航词，要么是「导航词 + 2 字尾缀」（相关页面/参考链接），
+    总长 > 6 一律当正文。
+    """
+    t = line.lstrip("#").strip()
+    t = re.sub(r"^[^\w\u4e00-\u9fff]+", "", t)      # 去 emoji / 符号前缀（🔗）
+    t = re.sub(r"^[\d\s、.．]+", "", t)              # 去掉「5. 」编号
+    t = re.split(r"[（(]", t)[0].strip()
+    if not t:
+        return False
+    return len(t) <= 6 and any(t.startswith(k) for k in SEM_NAV_SECTIONS)
+
 
 def sem_collect_mentions(notes, target: str, limit: int = 6):
     """在库内找「提到 target」的原文行。代码抽取、不经模型 —— 摘录天然无幻觉。
 
-    只挑有信息量的行：跳过 changelog/log/index 这类流水与索引文件，
-    跳过「> 关联：[[a]] | [[b]] | [[c]]」式导航行（它只是指向，不解释概念）。
-    实测不加这两条时，Docker 页 5 条摘录里 2 条是删除容器的日志、HNSW 页 2 条是索引行。
+    只挑有信息量的行，四道过滤都是实测踩过的坑：
+
+      · 跳过 changelog/log/index 这类流水与索引文件，以及 auto-stub 落点页（摘录的摘录）
+      · 跳过「> 关联：[[a]] | [[b]] | [[c]]」式导航行（它只是指向，不解释概念）
+      · 跳过导航型小节整段（`## 🔗 相关页面` 下的「- [[注意力机制]] - Transformer 的核心机制」
+        长度 34 > 25，旧版短残行规则拦不住，于是成了落点页素材）
+      · 跳过元讨论行（含「空壳页 / 死链 / 待写状态」的行在讨论该不该建页，不是解释概念；
+        实测会让落点页正文变成「按规范不要建这一页」的自相矛盾）
+      · 标题命中时改取该节第一句实质行（`## 5. 注意力机制（Attention）` 这种标题本身被
+        `#` 过滤掉，而节内正文不重复概念名 —— 真有内容的一节全被跳过，只剩导航行能收）
     """
     hits, tn = [], sem_norm(target)
     for n in notes:
@@ -2695,10 +2724,36 @@ def sem_collect_mentions(notes, target: str, limit: int = 6):
         src = read_text(n["path"])
         if sem_is_auto_stub(src):
             continue                       # 不拿落点页当素材：那是摘录的摘录，会自我复读
+
+        cands = []                         # 本篇的候选素材（正文命中行 / 标题命中节的实质句）
+        head_hit = None                    # (标题级别, 行号)：当前所在小节标题命中了 target
+        sec_nav, in_fence = False, False
         for i, line in enumerate(src.splitlines(), 1):
             s = line.strip()
-            if not s or s.startswith("#") or s.startswith("```") or s.startswith("|"):
+            if s.startswith("```"):
+                in_fence = not in_fence
                 continue
+            if in_fence:
+                continue
+            if s.startswith("#"):
+                lvl = len(s) - len(s.lstrip("#"))
+                if head_hit and lvl <= head_hit[0]:
+                    head_hit = None        # 同级或更高的新标题 = 退出该节
+                sec_nav = sem_nav_heading(s)
+                if target in s and not sec_nav:
+                    head_hit = (lvl, i)    # 这一节在讲 target，正文不必重复概念名
+                continue                   # 标题行自身不含可摘的叙事
+            if head_hit is not None:       # 该节第一句实质行 = 定义 / 步骤
+                if s and not s.startswith(("|", ">", "- ", "* ")) and len(s) >= 12:
+                    cands.append({"stem": n["stem"], "line": i, "text": s[:180]})
+                    head_hit = None
+                continue
+            if not s or s.startswith("|"):
+                continue
+            if sec_nav:
+                continue                   # 相关/参见/索引小节整段不收
+            if SEM_META_LINE.search(s):
+                continue                   # 元讨论行：讨论「该不该建页」，不是解释概念
             if s.startswith(">") and s.count("[[") >= 2:
                 continue                   # 导航行
             if s.count("[[") >= 3:
@@ -2707,8 +2762,10 @@ def sem_collect_mentions(notes, target: str, limit: int = 6):
                 own = [x.strip() for x in re.findall(r"\[\[([^\]|#]+)", s)]
                 if own and len(s) < 25 and all(sem_norm(x.split("/")[-1]) == tn for x in own):
                     continue               # 「- [[Docker]] - 容器技术」这类短残行；长句里的自链有信息量
-                hits.append({"stem": n["stem"], "line": i, "text": s[:180]})
-                break
+                cands.append({"stem": n["stem"], "line": i, "text": s[:180]})
+                break                      # 每篇只取一处正文命中
+        if cands:
+            hits.append(max(cands, key=lambda h: len(h["text"])))   # 一篇一条，取信息量大的
     hits.sort(key=lambda h: len(h["text"]), reverse=True)   # 长句信息量更大
     seen, uniq = set(), []                                  # 同一句在文稿与 wiki 页里常有副本
     for h in hits:
