@@ -68,9 +68,9 @@
 
 > 上升那三条必须同时成立，缺一条就不配进 L0 —— 这就是后文反复提到的**三闸门**。
 
-## 七条铁律
+## 八条铁律
 
-整套方法浓缩成七条，改自己的记忆协议时可以直接照抄（第 4 条把目录名换成你自己的）：
+整套方法浓缩成八条，改自己的记忆协议时可以直接照抄（第 4 条把目录名换成你自己的）：
 
 | # | 铁律 | 一句话理由 |
 |---|---|---|
@@ -81,6 +81,7 @@
 | 5 | **改动后校验指针** | 改名/移动后跑 lint 或全文比对裸路径，失效指针比没有指针更糟 |
 | 6 | **状态不手写，用时现算** | 进度/上线/等拍板不进记忆，最多留「去哪看 + 怎么看」 |
 | 7 | **每条带保鲜期** | `verified` 按 30/90/180 天三档复核；到期先实测，别刷日期 |
+| 8 | **硬闸门 > 软提示** | 「记得写收尾文档」只写在提示词里就会静默失效，落到 `pre-commit` 才算数 |
 
 第 7 条附带的写法约束：**改错改写原句、作废直接删**（git 有历史），不追加 `UPDATE` 补丁小节，
 也不留「已搬走」空纸条 —— 这类补丁会让下一个会话分不清哪个值是真的。
@@ -283,9 +284,9 @@ amk.py stamp --vault "$VAULT" --files X --by agent   # 手工改过文件后补 
 ```
 docs/       方法论 01-10（架构/写入/升降级/启动/维护/反模式/接入/迁移/Obsidian/Dead Ends）
 scripts/    amk.py 单文件 CLI
-adapters/   Hermes desktop 接入片段：SOUL 协议、cron 提示词、L0 示例
+adapters/   Hermes desktop 接入片段：SOUL 协议、cron 提示词、L0 示例；git-hooks/ 提交硬闸门
 examples/   脱敏样例 vault，可直接 lint 跑通；patches/ 下有认知墓碑（Dead Ends）参考补丁
-tests/      回归测试 step7-12：dream 端到端 / verify 只读性 / 语义层落点页 / AUTO 统计块 / stamp / auto-stub 防增殖
+tests/      回归测试 step7-13：dream 端到端 / verify 只读性 / 语义层落点页 / AUTO 统计块 / stamp / auto-stub 防增殖 / git 硬闸门
 ```
 
 ### 跑回归测试
@@ -293,6 +294,7 @@ tests/      回归测试 step7-12：dream 端到端 / verify 只读性 / 语义�
 ```bash
 cd tests/step7 && ./rebuild.sh && ./run-step7.sh    # step8-11 同样：先 rebuild.sh 再 run-step*.sh
 cd tests/step12 && ./run-step12.sh                  # step12 自己造 fixture，没有 rebuild.sh
+cd tests/step13 && ./run-step13.sh                  # git 闸门：六拦三放，自带临时仓库
 ```
 
 fixture 全是脚本现场造的临时 vault（已被 `.gitignore` 排除），仓库里只有测试脚本本身；

@@ -38,6 +38,8 @@ tests/step10/vault/
 tests/step10/readme.bak
 tests/step11/vault/
 tests/step12/vault/
+# Step 13 fixture 生成物：临时 git 仓库（每次 run 重建）
+tests/step13/work/
 
 # ── 公开仓库默认禁止提交（脱敏规范 §7）──
 # 凭据与私钥

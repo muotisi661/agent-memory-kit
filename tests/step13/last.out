@@ -1,0 +1,13 @@
+
+ERROR: memory docs gate. Commit blocked, missing: changelog.md index.md
+
+❌ 笔记收尾文档没齐，提交被拒绝。缺: changelog.md index.md
+   本次要提交的笔记:
+     agent-memory/facts/中文笔记.md
+   补法:
+     - agent-memory/changelog.md 顶部补一条（## YYYY-MM-DD（主题）：一句话）
+     - agent-memory/index.md 的「当前状态 / 最近更新」同步
+     - 单次改动 ≥20 篇时落一篇 session-notes/YYYY-MM-DD-主题.md
+     - 新增 session-note 时在 session-notes/README.md 的表里补一行
+   为什么用硬闸门：「记得写收尾文档」写在提示词里，skill 没加载/上下文被压缩时就静默失效。
+   应急绕过：AMK_BYPASS=1 git commit ...（或 git commit --no-verify）

@@ -174,6 +174,38 @@ git add -A && git commit -m "记忆库初始化"
 
 > 注意：**不要把密码、token 提交进 git**。这也是易腐值规则的另一半理由 —— 不写值，就不会泄露。
 
+## 把收尾规则变成硬闸门
+
+前面所有「记得写 changelog / 记得更新 index / 记得标 verified」都是**软约束**：规则写在 SOUL 或 skill 里，
+skill 没被加载、或用长会话压缩后淡出上下文，规则就静默失效 —— 而且没人会去核对「这次提交是不是漏了收尾文档」。
+挪到 git `pre-commit` 上才叫强制（社区共识：hook 强于 prompt）。
+
+参考实现：[`adapters/hermes/git-hooks/pre-commit`](../adapters/hermes/git-hooks/pre-commit)（单文件 POSIX sh，
+路径与目录全部走环境变量）。六道闸门：
+
+| # | 拦截条件 | 理由 |
+|---|---|---|
+| 0 | 存在 `.dream-lock` | dream 写到一半的产物被 `git add -A` 收走就永久进历史 |
+| 1 | 改了记忆库笔记但没同时暂存 `changelog.md` | 没有「做过什么」的时间线 |
+| 2 | 改了笔记但没同时暂存 `index.md` | 索引与现状脱节，下个会话照旧索引走 |
+| 3 | 单次改动 ≥20 篇却没暂存 `session-notes/*.md` | 批量改动没有过程记录，只剩结论 |
+| 4 | 新增 session-note 却没同时暂存 `session-notes/README.md` | 档案表越写越漂 |
+| 5 | 配置速查类（`references/` 等）改了但 frontmatter 没 `verified` | 这类文档最容易写死状态然后烂掉 |
+| 6 | `amk.py fmcheck` 非 0（重复 key / 块未闭合 / tags 非法） | 坏 frontmatter 会让 YAML 静默覆盖，检索时才发现 |
+
+实施时踩过的五个坑：
+
+1. **`.git/hooks/` 不进版本控制** —— hook 脚本放在仓库里（可 review、可同步），但 clone 后**必须重装**：
+   `git config core.hooksPath <仓库内 hook 目录>`。把这条写进仓库 README / AGENTS.md，
+   否则半年后没人知道「为什么我的提交没被拦」。
+2. **Windows 上 hooksPath 必须原生路径** —— `D:/proj/hooks` 可以，MSYS 的 `/d/proj/hooks` 会让 git
+   **静默**找不到 hook（无警告，`git hook run pre-commit` 报 `cannot find a hook named pre-commit`）。
+3. **中文文件名要 `-c core.quotepath=false`** —— 否则 `git diff --cached --name-only` 输出
+   `"agent-memory/\345…"`，所有 `^prefix` 的 grep 匹配不上 → 闸门对中文笔记**静默失效**，看起来一切正常。
+4. **必须留应急出口**，并且绕过时打印一行留痕（`AMK_BYPASS=1`）。没有出口，第一次急着提交的人会直接删 hook。
+5. **验收要看到「拒绝」**，不能只看「装完了」。造一次该被拒的提交（改笔记但不带 changelog），
+   确认退出码非 0。回归用例见 `tests/step13/run-step13.sh`：九种情形（六拦三放）。
+
 ## 什么时候该放弃一套记忆
 
 出现以下症状说明结构错了，不是维护不够：
