@@ -1558,6 +1558,22 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
+def _inside_vault(vault: Path, rel: str) -> Path:
+    """把提案里的相对路径钉死在 vault 内。
+
+    manifest 里的 `path` / `target` 最终会走到 `os.replace`，而提案内容来自模型判断
+    （`dream-semantic --llm-page` 让模型整篇写），所以必须防 `../` 穿越 ——
+    否则一份被污染的 manifest 就能写到 vault 之外。
+    """
+    root = vault.resolve()
+    p = (root / rel).resolve()
+    try:
+        p.relative_to(root)
+    except ValueError:
+        raise RuntimeError(f"拒绝写入 vault 之外的路径：{rel}")
+    return p
+
+
 def dream_safe_write(path: Path, text: str, tmp_dir: Path) -> None:
     """原子写：tmp 落在 dream-output/.tmp/，同卷 os.replace，跨卷 shutil.move。
 
@@ -2219,26 +2235,25 @@ def cmd_dream_apply(args):
         cf = it.get("create_file")
         # 这一段是全项目唯一允许写 agent-memory/ 的代码路径（人工 --yes 触发），仍走原子替换
         if cf:
-            p = (vault / cf["path"]).resolve()
+            p = _inside_vault(vault, cf["path"])          # 防 ../ 穿越
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
-            tmp.write_text(cf["content"], encoding="utf-8")
+            # 新建文件统一 LF：仓库普遍 eol=lf，写成 CRLF 会让 diff 显示全文改动
+            tmp.write_bytes(cf["content"].replace("\r\n", "\n").encode("utf-8"))
             os.replace(tmp, p)
             it["status"] = "applied"
             it["applied_at"] = datetime.now().isoformat(timespec="seconds")
             changed.append(cf["path"])
             print(f"✔ {it['id']} 已写入 {cf['path']}（{len(cf['content'])} 字）")
             continue
-        target = vault / it["target"]
+        target = _inside_vault(vault, it["target"])      # 同样防穿越
         text = read_text(target)
         old, new = it["proposed_edit"]["old"], it["proposed_edit"]["new"]
         if old not in text:
             print(f"⚠ {it['id']} 目标行已不存在，跳过：{it['target']}")
             it["status"] = "stale-evidence"
             continue
-        tmp = target.with_suffix(target.suffix + f".{os.getpid()}.tmp")
-        tmp.write_text(text.replace(old, new, 1), encoding="utf-8")
-        os.replace(tmp, target)
+        _write_keep_eol(target, text.replace(old, new, 1))   # 保留原行尾，避免全文 diff
         it["status"] = "applied"
         it["applied_at"] = datetime.now().isoformat(timespec="seconds")
         changed.append(it["target"])
@@ -3214,9 +3229,7 @@ def cmd_refresh_index(args):
         if n:
             stale.append(p.relative_to(vault).as_posix())
             if args.write:
-                tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
-                tmp.write_text(new_text, encoding="utf-8")
-                os.replace(tmp, p)
+                _write_keep_eol(p, new_text)   # 保留原行尾，避免全文 diff
                 touched += 1
     mode = "写入" if args.write else "检查"
     print(f"[{mode}] 扫描 {len(targets)} 个文件：过期 {len(stale)} · 无标记块 {len(missing)}")

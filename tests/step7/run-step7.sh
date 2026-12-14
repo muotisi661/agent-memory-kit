@@ -53,5 +53,27 @@ echo "════════ 5. apply 前后 git diff（vault 若是 git 库�
 echo "（本 fixture 的 vault 不是 git 仓库，用 sha256 前后对比代替，见第 3 步）"
 
 echo
+echo "════════ 6. 路径穿越防护（提案里的 ../ 必须被拒）════════"
+python - "$AMK" <<'PY'
+import importlib.util, sys, tempfile
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("amk", sys.argv[1])
+amk = importlib.util.module_from_spec(spec); spec.loader.exec_module(amk)
+with tempfile.TemporaryDirectory() as d:
+    v = Path(d)
+    (v / "facts").mkdir()
+    ok = amk._inside_vault(v, "facts/a.md")
+    print("  PASS  正常相对路径可解析 ->", ok.relative_to(v.resolve()).as_posix())
+    bad_list = ["../evil.md", "facts/../../evil.md"]
+    for bad in bad_list:
+        try:
+            amk._inside_vault(v, bad)
+        except RuntimeError as e:
+            print(f"  PASS  拒绝 {bad}（{e}）")
+        else:
+            print(f"  FAIL  {bad} 未被拒绝"); sys.exit(1)
+PY
+
+echo
 echo "✅ Step 7 流程跑完。人工审核见 proposal.md；apply 用："
 echo "   python $AMK dream-apply $RUN --yes"
