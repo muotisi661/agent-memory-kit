@@ -181,7 +181,7 @@ skill 没被加载、或用长会话压缩后淡出上下文，规则就静默�
 挪到 git `pre-commit` 上才叫强制（社区共识：hook 强于 prompt）。
 
 参考实现：[`adapters/hermes/git-hooks/pre-commit`](../adapters/hermes/git-hooks/pre-commit)（单文件 POSIX sh，
-路径与目录全部走环境变量）。六道闸门：
+路径与目录全部走环境变量）。七道闸门：
 
 | # | 拦截条件 | 理由 |
 |---|---|---|
@@ -191,7 +191,8 @@ skill 没被加载、或用长会话压缩后淡出上下文，规则就静默�
 | 3 | 单次改动 ≥20 篇却没暂存 `session-notes/*.md` | 批量改动没有过程记录，只剩结论 |
 | 4 | 新增 session-note 却没同时暂存 `session-notes/README.md` | 档案表越写越漂 |
 | 5 | 配置速查类（`references/` 等）改了但 frontmatter 没 `verified` | 这类文档最容易写死状态然后烂掉 |
-| 6 | `amk.py fmcheck` 非 0（重复 key / 块未闭合 / tags 非法） | 坏 frontmatter 会让 YAML 静默覆盖，检索时才发现 |
+| 6 | 暂存 diff 里出现凭据形态的串（`sk-` `ghp_` `AKIA` `PRIVATE KEY`） | 只写「去哪查」的指针，不写值；这条拦下来比事后吊销便宜一万倍 |
+| 7 | `amk.py fmcheck` 非 0（重复 key / 块未闭合 / tags 非法） | 坏 frontmatter 会让 YAML 静默覆盖，检索时才发现 |
 
 实施时踩过的五个坑：
 
@@ -204,7 +205,7 @@ skill 没被加载、或用长会话压缩后淡出上下文，规则就静默�
    `"agent-memory/\345…"`，所有 `^prefix` 的 grep 匹配不上 → 闸门对中文笔记**静默失效**，看起来一切正常。
 4. **必须留应急出口**，并且绕过时打印一行留痕（`AMK_BYPASS=1`）。没有出口，第一次急着提交的人会直接删 hook。
 5. **验收要看到「拒绝」**，不能只看「装完了」。造一次该被拒的提交（改笔记但不带 changelog），
-   确认退出码非 0。回归用例见 `tests/step13/run-step13.sh`：九种情形（六拦三放）。
+   确认退出码非 0。回归用例见 `tests/step13/run-step13.sh`：十一种情形（八拦三放）。
 
 ## 什么时候该放弃一套记忆
 

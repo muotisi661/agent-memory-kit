@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Step 13 回归：adapters/hermes/git-hooks/pre-commit 硬闸门
-#   拦截六种情形 + 三种该放行的情形 + AMK_BYPASS 应急出口
+#   拦截七种情形 + 三种该放行的情形 + AMK_BYPASS 应急出口
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -146,19 +146,46 @@ printf '\n- 一条\n' >> agent-memory/index.md
 git add -A
 run fail "重复 tags 键被 fmcheck 拦住" "frontmatter"
 
-echo "════════ 7. 应急出口 ════════"
+echo "════════ 7. 凭据形态拦截 ════════"
+TOK="sk-$(printf 'A%.0s' $(seq 1 32))"
+printf '
+- token: %s
+' "$TOK" >> agent-memory/facts/a.md
+printf '
+- 一条
+' >> agent-memory/changelog.md
+printf '
+- 一条
+' >> agent-memory/index.md
+git add -A
+run fail "暂存内容含 sk- 长串被拦" "credential"
+
+echo "════════ 8. 文档里写「模式说明」不算凭据 ════════"
+printf '
+- 凭据形如 sk-<32 位> 的一律不写值，只写去哪查
+' >> agent-memory/facts/a.md
+printf '
+- 一条
+' >> agent-memory/changelog.md
+printf '
+- 一条
+' >> agent-memory/index.md
+git add -A
+run pass "只描述模式、不含真值"
+
+echo "════════ 9. 应急出口 ════════"
 printf '\n追加\n' >> agent-memory/facts/a.md
 git add -A
 run pass "AMK_BYPASS=1 绕过全部检查" "" "AMK_BYPASS=1"
 
-echo "════════ 8. 中文文件名不被 quotepath 影响 ════════"
+echo "════════ 10. 中文文件名不被 quotepath 影响 ════════"
 printf -- '---\ntags:\n  - fact\n---\n\n# 中文笔记\n' > "agent-memory/facts/中文笔记.md"
 git add -A
 run fail "中文路径笔记同样被拦（quotepath=false 生效）" "memory docs gate"
 
 echo
 if [ "$fails" -eq 0 ]; then
-  echo "✔ Step 13 全部通过（9 个用例）"
+  echo "✔ Step 13 全部通过（11 个用例）"
   exit 0
 else
   echo "❌ Step 13 有 $fails 项失败"

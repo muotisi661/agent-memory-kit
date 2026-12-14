@@ -133,7 +133,26 @@ if [ -n "$CFG_NO_VER" ]; then
   exit 1
 fi
 
-# ── 闸门 6：全库 frontmatter 硬错误（重复 key / 块未闭合 / tags 非法）───────
+# ── 闸门 6：凭据形态的字符串不许进仓库 ─────────────────────────────────────
+# 行首 ^\+[^+] 排除 diff 的 "+++ b/..." 头。故意不回显命中原文（否则等于把凭据抄进终端日志）。
+CRED_HIT="$(git -c core.quotepath=false diff --cached -U0 --diff-filter=ACMR \
+  | grep -E '^\+[^+]' \
+  | grep -Ei '(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' \
+  | head -5)"
+if [ -n "$CRED_HIT" ]; then
+  N="$(printf '%s\n' "$CRED_HIT" | grep -c .)"
+  echo ""
+  echo "ERROR: $N possible credential(s) in the staged diff. Commit blocked."
+  echo ""
+  echo "❌ 暂存内容里有 $N 处疑似凭据（sk- / ghp_ / AKIA / PRIVATE KEY）。"
+  echo "   hook 不回显原文（回了就等于把凭据抄进日志）。自己定位："
+  echo "   grep -rn --exclude-dir=.git -E 'sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}' ."
+  echo "   规矩：只写「去哪查」的指针，不写值本身。值真进过公开历史 → 先吊销/轮换，再谈重写历史。"
+  echo "   应急绕过：AMK_BYPASS=1 git commit ...（确认是文档里的模式说明、不是真值）"
+  exit 1
+fi
+
+# ── 闸门 7：全库 frontmatter 硬错误（重复 key / 块未闭合 / tags 非法）───────
 if printf '%s\n' "$STAGED" | grep -qE '\.md$'; then
   if [ -f "$AMK_CLI" ] && command -v python >/dev/null 2>&1; then
     VAULT_ROOT="${AMK_VAULT_ROOT:-${VAULT_PREFIX%/}}"

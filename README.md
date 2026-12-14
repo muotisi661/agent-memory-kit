@@ -294,7 +294,7 @@ tests/      回归测试 step7-13：dream 端到端 / verify 只读性 / 语义�
 ```bash
 cd tests/step7 && ./rebuild.sh && ./run-step7.sh    # step8-11 同样：先 rebuild.sh 再 run-step*.sh
 cd tests/step12 && ./run-step12.sh                  # step12 自己造 fixture，没有 rebuild.sh
-cd tests/step13 && ./run-step13.sh                  # git 闸门：六拦三放，自带临时仓库
+cd tests/step13 && ./run-step13.sh                  # git 闸门：八拦三放，自带临时仓库
 ```
 
 fixture 全是脚本现场造的临时 vault（已被 `.gitignore` 排除），仓库里只有测试脚本本身；

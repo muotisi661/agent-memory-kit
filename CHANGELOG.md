@@ -8,13 +8,13 @@
 ### 新增
 
 - **git 提交硬闸门** [`adapters/hermes/git-hooks/pre-commit`](adapters/hermes/git-hooks/pre-commit)：
-  六道检查（`.dream-lock` / changelog / index / 批量 session-note / 新档案登记 / `verified` /
-  frontmatter 硬错误），路径与目录全部走环境变量，自带 `AMK_BYPASS=1` 应急出口。
-- `docs/05-maintenance.md`「把收尾规则变成硬闸门」：为什么软约束会静默失效、六道闸门清单、
+  七道检查（`.dream-lock` / changelog / index / 批量 session-note / 新档案登记 / `verified` /
+  凭据形态 / frontmatter 硬错误），路径与目录全部走环境变量，自带 `AMK_BYPASS=1` 应急出口。
+- `docs/05-maintenance.md`「把收尾规则变成硬闸门」：为什么软约束会静默失效、七道闸门清单、
   五个实施坑（`.git/hooks/` 不进版本控制、Windows `core.hooksPath` 必须原生路径、
   `core.quotepath=false` 否则中文笔记静默漏检等）。
 - 第八条铁律 **硬闸门 > 软提示**。
-- `tests/step13`：闸门回归，六拦三放共 9 个用例，自带临时仓库、不依赖外部状态。
+- `tests/step13`：闸门回归，八拦三放共 11 个用例，自带临时仓库、不依赖外部状态。
 
 ### 文档
 

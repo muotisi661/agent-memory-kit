@@ -5,7 +5,7 @@
 软约束为什么不够：规则写在 skill / SOUL 里，skill 没被加载、或用长会话压缩后淡出上下文，规则就静默失效 ——
 而没人会去核对「这条提交是不是漏了 changelog」。挪到 git 上才叫强制（社区共识：hook 强于 prompt）。
 
-## 六道闸门
+## 七道闸门
 
 | # | 拦截条件 | 触发场景 |
 |---|---|---|
@@ -15,9 +15,11 @@
 | 3 | 单次改动 ≥20 篇笔记，但没暂存 `session-notes/*.md` | 批量改动没有过程记录 |
 | 4 | 新增 session-note，但没同时暂存 `session-notes/README.md` | 档案表越写越漂 |
 | 5 | `references/` `wiki/references/` `instance-configs/` 下的笔记改了，但 frontmatter 没有 `verified: YYYY-MM-DD` | 配置速查最容易写死状态然后烂掉 |
-| 6 | 全库 frontmatter 硬错误（重复 key / 块未闭合 / tags 挤一行或粘连键值对） | `amk.py fmcheck` 非 0 退出 |
+| 6 | 暂存 diff 里出现凭据形态的串（`sk-` `ghp_` `AKIA` `PRIVATE KEY`） | 一眼看得出是密钥；宁可错拦（文档里写模式时给足上下文或用 `AMK_BYPASS`） |
+| 7 | 全库 frontmatter 硬错误（重复 key / 块未闭合 / tags 挤一行或粘连键值对） | `amk.py fmcheck` 非 0 退出 |
 
-第 6 道只在**本次有 .md 改动**时跑，几百篇约 0.3 秒。
+第 7 道只在**本次有 .md 改动**时跑，几百篇约 0.3 秒。第 6 道**故意不回显命中原文** ——
+回显就等于把凭据抄进终端日志和 CI 输出。
 
 ## 安装
 
