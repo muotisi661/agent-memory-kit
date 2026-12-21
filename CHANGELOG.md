@@ -14,6 +14,13 @@
   **不产 proposed_edit / create_file**（`dream-apply` 只认这两种，不会动冲突）—— 等人工裁决。
   产物只写 `dream-output/`；离线回归 `tests/step14`（正例 / 同义 / distinct / 泛称过滤 / 同文件不配对）。
 - `dream-status` 汇总新增「⚖ 待裁决冲突 N 条（frozen）」。
+- `dream-apply --yes` 写盘前备份 + 新命令 `dream-restore`：备份写进 `<run>/backup/backup_index.json`
+  与 `backup/files/<把 / 换成 __>.orig`（记 existed / sha256 / after_sha256）；`dream-restore <run>` 默认 dry-run，
+  `--yes` 还原被覆盖文件（原字节）、删除新建文件；apply 之后又被改过的文件默认整批拒绝，`--force` 才覆盖。
+  离线回归 `tests/step15`（backup 索引 / dry-run 不改 / 还原字节一致 / 冲突拒绝与 --force）。
+- `amk.py stats --layout flat` 新增 freshness 一行：按 `verified` 距今统计 `>30` / `>90` / `>180` 天与缺
+  `verified`（只统计 `agent-memory/facts` + `procedures`，跳过 README.md）。**纯展示**：不删文件、不改检索，
+  文案写「过期=待复核不是事实错」。离线回归 `tests/step16`（按 `date.today()` 现算，不写死日期）。
 
 ### 安全
 

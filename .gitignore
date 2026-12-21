@@ -46,6 +46,11 @@ tests/step13/work/
 # Step 14 fixture 生成物（dream-conflicts）
 tests/step14/vault/
 tests/step14/out*/
+# Step 15 fixture 生成物（dream-restore）
+tests/step15/vault/
+tests/step15/run_demo/
+# Step 16 fixture 生成物（freshness）
+tests/step16/vault/
 
 # ── 公开仓库默认禁止提交（脱敏规范 §7）──
 # 凭据与私钥

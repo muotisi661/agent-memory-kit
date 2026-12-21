@@ -1239,6 +1239,57 @@ def cmd_promote(args):
 
 # ---------------------------------------------------------------- stats
 
+def freshness_report(root: Path):
+    """按 frontmatter 的 verified 距今统计新鲜度（只读，不下结论：过期=待复核，不是事实错了）。
+
+    返回 {total, missing, over30, over90, over180}。
+    """
+    total = missing = o30 = o90 = o180 = 0
+    today = date.today()
+    for p in (sorted(root.rglob("*.md")) if root.exists() else []):
+        if p.name.lower() == "readme.md":            # 目录说明不算事实笔记
+            continue
+        fm, _ = split_frontmatter(read_text(p))
+        m = re.search(r"^verified\s*:\s*(\d{4}-\d{2}-\d{2})", fm or "", re.M)
+        total += 1
+        if not m:
+            missing += 1
+            continue
+        try:
+            d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            missing += 1
+            continue
+        age = (today - d).days
+        if age > 30:
+            o30 += 1
+        if age > 90:
+            o90 += 1
+        if age > 180:
+            o180 += 1
+    return {"total": total, "missing": missing, "over30": o30, "over90": o90, "over180": o180}
+
+
+def freshness_line(vault: Path) -> str:
+    """stats 用的一行摘要（flat 布局：vault/agent-memory 的 facts + procedures）。"""
+    root = vault / FLAT_DIR
+    if not root.exists():
+        return ""
+    agg = {"total": 0, "missing": 0, "over30": 0, "over90": 0, "over180": 0}
+    for sub in ("facts", "procedures"):
+        d = root / sub
+        if d.exists():
+            r = freshness_report(d)
+            for k in agg:
+                agg[k] += r[k]
+    r = agg
+    if not r["total"]:
+        return ""
+    return (f"保鲜（verified 距今，过期=待复核不是事实错）：>30 天 {r['over30']} · "
+            f">90 天 {r['over90']} · >180 天 {r['over180']}（共 {r['total']} 篇，"
+            f"缺 verified {r['missing']}）")
+
+
 def cmd_stats(args):
     vault = Path(args.vault).expanduser().resolve()
     layout = getattr(args, "layout", "nested")
@@ -1313,6 +1364,11 @@ def cmd_stats(args):
         for f in recent:
             ts = datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
             print(f"  {ts}  {f.relative_to(vault).as_posix()}")
+
+    if layout == "flat":
+        fl = freshness_line(vault)
+        if fl:
+            print("\n" + fl)
     return 0
 
 
