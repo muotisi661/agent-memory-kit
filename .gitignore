@@ -34,6 +34,7 @@ tests/step8/cfg/
 # Step 9 fixture 生成物（同上）
 tests/step9/vault/
 tests/step9/out*/
+tests/step9/fake_gateway_requests.jsonl
 
 # Step 10 fixture 生成物（同上）
 tests/step10/vault/

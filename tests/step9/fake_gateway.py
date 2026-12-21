@@ -89,6 +89,12 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n).decode("utf-8"))
+        # 记录收到的每个请求，供「发模型前脱敏」断言用
+        try:
+            with open("fake_gateway_requests.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(body, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
         msgs = body.get("messages") or []
         system = "".join(m.get("content", "") for m in msgs if m.get("role") == "system")
         user = "".join(m.get("content", "") for m in msgs if m.get("role") == "user")

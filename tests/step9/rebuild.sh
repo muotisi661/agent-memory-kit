@@ -59,6 +59,12 @@ for name, body in [
     if not p.exists():
         p.write_text(FM + f"# {name}\n\n{body}\n", encoding="utf-8")
 
+# ── 脱敏探针：凭据形态字符串（非真凭据）出现在 brief 里，发模型前必须被 [REDACTED]
+#    注：canary 在源码里分段拼接，避免本仓库自己的凭据闸门误报（string 运行时才成形）
+(V / "wiki/concepts" / "脱敏探针.md").write_text(
+    FM + "# 脱敏探针\n\n非真凭据的示例密钥：" + "sk-" + "CANARY1234567890ABCDEFGHIJ" + "。\n",
+    encoding="utf-8")
+
 # ── 干扰项：agent-memory 之外的普通笔记也要能扫到断链
 (V / "notes" / "杂记.md").write_text(FM + "# 杂记\n\n随手提到 [[Docker]]。\n\n虚拟化技术 在另一篇笔记里也被提到一次。\n\nDocker 在这里被当成容器运行时与虚拟机做对比，不是链接，是正文陈述。\n", encoding="utf-8")
 

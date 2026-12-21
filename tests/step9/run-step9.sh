@@ -11,6 +11,7 @@ cd "$(dirname "$0")"
 AMK="../../scripts/amk.py"
 PORT=18099
 export FREELMAPI_KEY=test-key
+rm -f fake_gateway_requests.jsonl
 
 python fake_gateway.py "$PORT" >/dev/null 2>&1 &
 GW=$!
@@ -48,6 +49,16 @@ m = json.load(open(sorted(glob.glob("out_llm/*/manifest.json"))[-1], encoding="u
 it = [i for i in m["items"] if i.get("link_target") == "短页概念"]
 ok = it and it[0]["action"] == "keep" and "内容过短" in it[0]["reason"]
 print(("  PASS  " if ok else "  FAIL  ") + "--llm-page 生成的短页被校验拒绝并 keep")
+sys.exit(0 if ok else 1)
+PY
+
+echo "════════ 2c. 脱敏：凭据形态不进模型 prompt ════════"
+python - <<'PY'
+import sys, pathlib
+p = pathlib.Path("fake_gateway_requests.jsonl")
+raw = p.read_text(encoding="utf-8") if p.exists() else ""
+ok = bool(raw) and "sk-CANARY" not in raw and "[REDACTED]" in raw
+print(("  PASS  " if ok else "  FAIL  ") + "凭据形态字符串在发模型前被脱敏为 [REDACTED]")
 sys.exit(0 if ok else 1)
 PY
 

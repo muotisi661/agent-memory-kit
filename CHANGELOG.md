@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### 安全
+
+- `dream-semantic` 发模型前脱敏：新增 `screen_secrets()`，`sem_llm_json` 送出 system/user 前把
+  `sk-` / `rk-` / `ghp_` / `github_pat_` / `AKIA` / `AIza` / `nvapi-` / `freellmapi-` / `tp-` /
+  `-----BEGIN ...-----` 形态的凭据字符串替换为 `[REDACTED]`。只改发出去的那份副本，磁盘笔记不动。
+  `tests/step9` 加「脱敏探针」fixture 与断言（假网关记录收到的每个请求，断言 canary 不在里面）。
+
 ### 修复
 
 - **`dream-semantic` wiki 索引丢弃全部分组（deepseek-flash 实测）**：`sem_render_wiki_index` 要求

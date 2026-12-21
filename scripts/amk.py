@@ -2546,11 +2546,35 @@ def sem_parse_json(text: str):
     return json.loads(t[i:j + 1], strict=False)
 
 
+_SECRET_PATTERNS = [
+    __import__("re").compile(r"(?:sk|rk)-[A-Za-z0-9_-]{20,}"),
+    __import__("re").compile(r"ghp_[A-Za-z0-9]{30,}"),
+    __import__("re").compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    __import__("re").compile(r"AKIA[0-9A-Z]{16}"),
+    __import__("re").compile(r"AIza[0-9A-Za-z_\-]{35}"),
+    __import__("re").compile(r"nvapi-[A-Za-z0-9_-]{30,}"),
+    __import__("re").compile(r"freellmapi-[0-9a-f]{40,}"),
+    __import__("re").compile(r"tp-[a-z0-9]{30,}"),
+    __import__("re").compile(r"-----BEGIN [A-Z ]+-----"),
+]
+
+
+def screen_secrets(text: str) -> str:
+    """发模型前把凭据形态字符串换成 [REDACTED]。只改发出去的副本，不动磁盘。"""
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub("[REDACTED]", text)
+    return text
+
+
 def sem_llm_json(base: str, key: str, model: str, system: str, user: str,
                  timeout: int = 90, retries: int = 3, max_tokens: int = 1500):
-    """一次 JSON 模式调用。零第三方依赖：urllib。失败重试后抛出，调用方降级为 keep。"""
+    """一次 JSON 模式调用。零第三方依赖：urllib。失败重试后抛出，调用方降级为 keep。
+
+    发出去的 system / user 先过 screen_secrets：vault 里的凭据形态字符串不进第三方模型。
+    """
     import time
     import urllib.request
+    system, user = screen_secrets(system), screen_secrets(user)
     payload = {"model": model,
                "messages": [{"role": "system", "content": system},
                             {"role": "user", "content": user}],
