@@ -2241,6 +2241,15 @@ def cmd_dream_apply(args):
     if args.only:
         want = {s.strip() for s in args.only.split(",") if s.strip()}
         items = [it for it in items if it["id"] in want]
+    if getattr(args, "types", None):
+        want_types = {s.strip().lower() for s in args.types.split(",") if s.strip()}
+        items = [it for it in items
+                 if str(it.get("action") or it.get("verdict") or "").lower() in want_types]
+    if getattr(args, "min_confidence", None):
+        order = {"low": 0, "medium": 1, "high": 2}
+        floor = order.get(str(args.min_confidence).lower(), 0)
+        items = [it for it in items
+                 if order.get(str(it.get("confidence", "")).lower(), 0) >= floor]
 
     todo = [it for it in items if it["status"] == "pending"
             and (it.get("proposed_edit") or it.get("create_file"))]
@@ -3982,6 +3991,12 @@ def run_runtime_claim(claim: dict):
 
 
 _KIND_LABEL = {"path": "路径存在", "command": "命令可用", "port": "端口监听", "config": "配置值"}
+_KIND_HINT = {
+    "path": "先确认是否真的删了：是 → 删该段或改成新路径；不是 → 修路径（本机盘符路径以实测为准）",
+    "command": "装回命令，或把「可用 / 在 PATH」的措辞改成现状",
+    "port": "服务在跑吗？没起 → 启动后复测；已弃用 → 改正文",
+    "config": "读配置文件核对：值变了 → 改正文；配置被改回去了 → 改配置",
+}
 
 
 def _short(s: str, n: int = 60) -> str:
@@ -4069,6 +4084,7 @@ def cmd_verify(args):
                       f"- {where}：`{r['text'][:RUNTIME_EXCERPT]}`",
                       f"- 实测：{r['detail']}",
                       f"- 声称：{claim_txt}",
+                      f"- 建议：{_KIND_HINT.get(r['kind'], '人工核对')}",
                       ""]
 
     def _line_cell(r):
@@ -4088,10 +4104,11 @@ def cmd_verify(args):
     nolisten = [r for r in rows if r["status"] == "no_listen"]
     if nolisten:
         lines += ["## ⚠ 声称在跑但没有监听（可能只是没启动）", "",
-                  "| id | 目标 | 行 | 声明 | 实测 |", "|---|---|---|---|---|"]
+                  "| id | 目标 | 行 | 声明 | 实测 | 建议 |", "|---|---|---|---|---|---|"]
         for r in nolisten:
             lines.append(f"| {r['id']} | `{r['target']}` | {_line_cell(r)} | "
-                         f"`{_short(r['text'])}` | {_detail_cell(r)} |")
+                         f"`{_short(r['text'])}` | {_detail_cell(r)} | "
+                         f"服务未启动；起服务后复测，或改正文 |")
         lines.append("")
 
     skpd = [r for r in rows if r["status"] == "skipped"]
@@ -4233,6 +4250,9 @@ def build_parser():
     sp.add_argument("run_dir", help="dream 输出目录（dream-output/<date>-<id>）")
     sp.add_argument("--yes", action="store_true", help="真正写入（不加则只打印 diff）")
     sp.add_argument("--only", help="只应用这些 id（逗号分隔，如 p001,p003）")
+    sp.add_argument("--types", help="只应用这些类型（逗号分隔，如 edit,create 或 contradicted,stale）")
+    sp.add_argument("--min-confidence", choices=["low", "medium", "high"],
+                    help="只应用置信度不低于该值的条目")
     sp.add_argument("--no-stamp", dest="stamp", action="store_false",
                     help="不写 updated/updated_by/model（默认写）")
     sp.set_defaults(func=cmd_dream_apply)

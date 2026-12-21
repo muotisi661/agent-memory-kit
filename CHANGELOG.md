@@ -21,6 +21,9 @@
 - `amk.py stats --layout flat` 新增 freshness 一行：按 `verified` 距今统计 `>30` / `>90` / `>180` 天与缺
   `verified`（只统计 `agent-memory/facts` + `procedures`，跳过 README.md）。**纯展示**：不删文件、不改检索，
   文案写「过期=待复核不是事实错」。离线回归 `tests/step16`（按 `date.today()` 现算，不写死日期）。
+- `dream-apply` 新增 `--types <edit,create|contradicted,stale>` 与 `--min-confidence low|medium|high`
+  两个过滤器（与 `--only` 并列）；回归并入 `tests/step15` 第 5 节。
+- `verify` 报告：每条「不一致」多一行「建议」；「端口未监听」表新增「建议」列（`_KIND_HINT` 按 kind 给处置方向）。
 
 ### 安全
 
