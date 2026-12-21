@@ -2180,6 +2180,7 @@ def cmd_dream_apply(args):
         return 2
     manifest = json.loads(read_text(mpath))
     vault = Path(manifest["vault"]).resolve()
+    tmp_dir = Path(manifest.get("out_tmp") or (run_dir / DREAM_TMP_NAME))
     items = manifest["items"]
     if args.only:
         want = {s.strip() for s in args.only.split(",") if s.strip()}
@@ -2249,6 +2250,29 @@ def cmd_dream_apply(args):
         print("\n[dry-run] 未写入任何文件。加 --yes 才会真正写入。")
         return 0
 
+    # ── 备份：写盘前把将被改动的原文件字节存进 <run>/backup/，供 dream-restore 撤销。
+    #    文件名把 `/` 编成 `__`：路径里不能出现名为 agent-memory 的目录段（dream_safe_write 拒写）。
+    backup_dir = run_dir / "backup"
+    back_idx = {"vault": str(vault), "created_at": datetime.now().isoformat(timespec="seconds"),
+                "files": {}}
+    for it in todo:
+        cf = it.get("create_file")
+        rel = cf["path"] if cf else it["target"]
+        if rel in back_idx["files"]:
+            continue
+        p = _inside_vault(vault, rel)
+        entry = {"path": rel, "existed": p.exists()}
+        if p.exists():
+            raw = p.read_bytes()
+            bp = backup_dir / "files" / (rel.replace("/", "__") + ".orig")
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            bp.write_bytes(raw)
+            entry["backup_file"] = bp.relative_to(run_dir).as_posix()
+            entry["sha256"] = sha256_file(p)
+        back_idx["files"][rel] = entry
+    dream_safe_write(backup_dir / "backup_index.json",
+                     json.dumps(back_idx, ensure_ascii=False, indent=2), tmp_dir)
+
     changed = []
     for it in todo:
         cf = it.get("create_file")
@@ -2278,8 +2302,7 @@ def cmd_dream_apply(args):
         changed.append(it["target"])
         print(f"✔ {it['id']} 已写入 {it['target']}")
 
-    dream_safe_write(mpath, json.dumps(manifest, ensure_ascii=False, indent=2),
-                     Path(manifest.get("out_tmp") or (run_dir / DREAM_TMP_NAME)))
+    dream_safe_write(mpath, json.dumps(manifest, ensure_ascii=False, indent=2), tmp_dir)
 
     # 写入即盖章：被 dream 改过的笔记自带「哪天 / 谁 / 什么模型」，不靠文件末尾那行
     if getattr(args, "stamp", True) and changed:
@@ -2289,6 +2312,14 @@ def cmd_dream_apply(args):
             n_stamped += (st == "stamped")
         print(f"已给 {n_stamped} 个文件写 updated / updated_by / model"
               f"（其余无 frontmatter 或本就一致）")
+
+    # 记录最终 sha（盖章之后）—— restore 用它判断「apply 之后有没有被别人再改过」
+    for rel in changed:
+        e = back_idx["files"].get(rel)
+        if e is not None and (vault / rel).exists():
+            e["after_sha256"] = sha256_file(vault / rel)
+    dream_safe_write(backup_dir / "backup_index.json",
+                     json.dumps(back_idx, ensure_ascii=False, indent=2), tmp_dir)
 
     print(f"\n改了 {len(changed)} 个文件：" + ("、".join(changed) if changed else "无"))
     print("未做任何 git 操作。")
@@ -2301,6 +2332,67 @@ def cmd_dream_apply(args):
         # 部分应用比全失败更危险：退出码必须非 0，否则脚本/agent 会当成「全应用了」
         print(f"⚠ {stale_n} 条因目标行已不存在被跳过（其余已应用）—— 建议重新跑 dream 生成新提案")
         return 3
+    return 0
+
+
+def cmd_dream_restore(args):
+    """撤销一次 dream-apply：按 <run>/backup/backup_index.json 还原被覆盖的文件、删除新建的文件。
+
+    默认 dry-run；--yes 才写。若文件在 apply 之后又被改过（sha256 不一致）→ 整体拒绝，
+    传 --force 才覆盖（会盖掉后续改动，慎用）。
+    """
+    run_dir = Path(args.run_dir).expanduser().resolve()
+    idx_path = run_dir / "backup" / "backup_index.json"
+    if not idx_path.exists():
+        print(f"没有备份索引（未 apply 过，或旧版 apply 没留备份）：{idx_path}")
+        return 2
+    idx = json.loads(read_text(idx_path))
+    vault = Path(idx.get("vault") or "").resolve()
+    files = idx.get("files") or {}
+    if not files:
+        print("备份索引里没有文件记录")
+        return 0
+    plan, conflicts = [], []
+    for rel, e in files.items():
+        p = _inside_vault(vault, rel)
+        if e.get("existed"):
+            bp = run_dir / e.get("backup_file", "")
+            if not bp.exists():
+                conflicts.append((rel, "备份文件丢失"))
+                continue
+            exp = e.get("after_sha256") or e.get("sha256")
+            if p.exists() and exp and sha256_file(p) != exp and not args.force:
+                conflicts.append((rel, "apply 之后又被改过（sha256 不一致）→ 加 --force 才覆盖"))
+                continue
+            plan.append(("restore", rel))
+        elif p.exists():
+            plan.append(("delete", rel))
+    if conflicts:
+        print("❌ 拒绝还原（有冲突）：")
+        for rel, why in conflicts:
+            print(f"   {rel} — {why}")
+        return 1
+    if not plan:
+        print("没有需要还原的文件（目标已与备份一致或不存在）")
+        return 0
+    verb = "将" if not args.yes else ""
+    for op, rel in plan:
+        print(f"{'[dry-run] ' if not args.yes else ''}{verb} {op}：{rel}")
+    if not args.yes:
+        print("\n[dry-run] 未改任何文件。加 --yes 才会真正还原。")
+        return 0
+    for op, rel in plan:
+        p = _inside_vault(vault, rel)
+        if op == "restore":
+            e = files[rel]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes((run_dir / e["backup_file"]).read_bytes())
+        else:
+            p.unlink()
+    idx["restored_at"] = datetime.now().isoformat(timespec="seconds")
+    dream_safe_write(idx_path, json.dumps(idx, ensure_ascii=False, indent=2),
+                     run_dir / DREAM_TMP_NAME)
+    print(f"✔ 已还原 {len(plan)} 个文件（备份索引已标 restored_at）")
     return 0
 
 
@@ -3122,6 +3214,7 @@ CONFLICT_GENERIC_SUBJECTS = {
     "项", "值", "内容", "状态", "类型", "用途", "项目", "现状", "特点", "指标", "备注", "说明",
     "文件", "工具", "模型", "版本", "端口", "有效期", "provider名称", "baseurl", "安装位置",
     "操作系统", "cpu", "内存", "gpu", "显存占用", "生成速度", "速度",
+    "apikey", "dns", "型号", "实测", "插件", "格式", "组件", "入口", "注意",
 }
 
 _CONFLICT_BOLD_RE = re.compile(r"^[-*]?\s*\*\*([^*：:]{2,24})\*\*\s*[：:]\s*(.+?)\s*$")
@@ -4087,6 +4180,12 @@ def build_parser():
     sp.add_argument("--no-stamp", dest="stamp", action="store_false",
                     help="不写 updated/updated_by/model（默认写）")
     sp.set_defaults(func=cmd_dream_apply)
+
+    sp = sub.add_parser("dream-restore", help="撤销一次 dream-apply：按备份还原被覆盖文件 / 删除新建文件（默认 dry-run）")
+    sp.add_argument("run_dir", help="那次 apply 的 run 目录")
+    sp.add_argument("--yes", action="store_true", help="真正还原（不加则只打印）")
+    sp.add_argument("--force", action="store_true", help="apply 之后又被改过的文件也强行还原")
+    sp.set_defaults(func=cmd_dream_restore)
 
     sp = sub.add_parser("dream-status", help="列出提案状态与 .dream-lock 情况")
     add_vault(sp)
