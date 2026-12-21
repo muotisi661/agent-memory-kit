@@ -7,6 +7,11 @@
 
 ### 修复
 
+- **`dream-semantic` wiki 索引丢弃全部分组（deepseek-flash 实测）**：`sem_render_wiki_index` 要求
+  `path` 精确等于 `wiki/concepts/X.md`，模型实际常只回文件名（`X.md`）→ 48 篇 used=0，
+  低于阈值整页被丢（`wiki 索引覆盖不足（0/48），丢弃`）。现在：缺目录前缀就补、缺 `.md` 就补，
+  仍不中再按唯一 stem 兜底。另：wiki 分支 `max_tokens=2500` 对 reasoning 模型不够（思考把额度吃光、
+  `finish_reason=length`、content 无 JSON），提到 8000（实测 9000 时 48 篇一次 stop）。
 - **`dream-semantic` 落点页素材被污染**：`sem_collect_mentions` 把两类零信息行当成「库内原文摘录」——
   ① `## 🔗 相关页面` 下的 `- [[X]] - 一句话` 导航列表项（长度 27 > 25，旧「短残行」规则拦不住）；
   ② 讨论该不该建页的元讨论行（如「不为消死链批量建空壳页：X 这类概念标记是待写状态」）。

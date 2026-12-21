@@ -2805,13 +2805,26 @@ def sem_render_wiki_index(dir_rel: str, intro: str, groups, notes_in_dir):
     if intro:
         lines += [intro.strip(), ""]
     used = 0
+    dir_pref = dir_rel.rstrip("/") + "/"
     for g in groups:
         name = str(g.get("name") or "").strip() or "其他"
         lines += [f"## {name}", ""]
         for it in g.get("items") or []:
-            rel = str(it.get("path") or "").strip()
+            rel = str(it.get("path") or "").strip().strip("[]")
             if rel not in stem_of:
-                continue
+                # 模型常只给文件名（不带目录前缀）或缺 .md：补前缀再匹配一次
+                cand = rel if rel.startswith(dir_pref) else dir_pref + rel
+                if not cand.endswith(".md"):
+                    cand += ".md"
+                if cand in stem_of:
+                    rel = cand
+                else:
+                    # 再退一步：按唯一 stem 匹配
+                    hits = [k for k, v in stem_of.items() if v == Path(rel).stem]
+                    if len(hits) == 1:
+                        rel = hits[0]
+                    else:
+                        continue
             desc = str(it.get("desc") or "").strip().replace("\n", " ")[:80]
             lines.append(f"- [[{stem_of[rel]}]] — {desc}" if desc else f"- [[{stem_of[rel]}]]")
             used += 1
@@ -2971,8 +2984,9 @@ def cmd_dream_semantic(args):
                         + "\n\n只允许使用上面出现的 path 原文。")
                 calls += 1
                 try:
+                    # max_tokens 给足：reasoning 模型（如 deepseek-flash）在 2500 时常把额度全花在思考上
                     out = sem_llm_json(base, key, model, SEM_SYS_WIKI, user, timeout=args.timeout,
-                                       max_tokens=2500)
+                                       max_tokens=8000)
                 except Exception as e:
                     counters["error"] += 1
                     print(f"  ✗ wiki 索引生成失败：{e}")
