@@ -2330,6 +2330,7 @@ def cmd_dream_status(args):
         _print_runtime_summary(out_root)
         return 0
     print(f"{'run':<40}{'生成时间':<21}{'条数':>5}{'pending':>9}{'applied':>9}{'其他':>7}")
+    conf_total = 0
     for r in runs:
         try:
             m = json.loads(read_text(r / "manifest.json"))
@@ -2338,8 +2339,13 @@ def cmd_dream_status(args):
         items = m.get("items", [])
         pend = sum(1 for i in items if i.get("status") == "pending")
         appl = sum(1 for i in items if i.get("status") == "applied")
+        conf_total += sum(1 for i in items
+                          if i.get("task") == "conflict" and i.get("status") == "frozen")
         print(f"{r.name:<40}{m.get('generated_at',''):<21}{len(items):>5}{pend:>9}{appl:>9}"
               f"{len(items)-pend-appl:>7}")
+    if conf_total:
+        print(f"\n⚖ 待裁决冲突 {conf_total} 条（frozen；dream-apply 不会动它们，"
+              f"人工裁决后直接改笔记）")
     # 锁状态
     vault = Path(args.vault).expanduser().resolve()
     lock = vault / LOCK_NAME
@@ -3086,6 +3092,222 @@ def cmd_dream_semantic(args):
             print(f"✔ 提案已写入 {run_dir}")
             print(f"  edit {counters['edit']} · create {counters['create']} · "
                   f"keep {counters['keep']} · error {counters['error']} · 调用 {calls} 次")
+        return 0
+    finally:
+        lock.release()
+
+
+# ---------------------------------------------------------------- dream-conflicts（语义矛盾检测）
+#
+# 待办 3 的落地：同主语、不同值 → 候选对（纯代码聚类）→ LLM 只回答
+# 「同一实体吗？冲突、同义、还是碰巧同名（distinct）？哪条更新？」
+# → conflict 提案（frozen）等人裁决，**不产 proposed_edit，dream-apply 不会动它**。
+#
+# 依据（2026-12 社区）：MemStrata —— staleness 判定必须结构化（subject, relation）；
+# STALE —— 隐式冲突不能只靠模型，所以候选由代码给；hermes-dreaming —— 数字不同
+# 是「可能更新（conflicts）」而不是重复。
+
+CONFLICT_SYS = (
+    "你在检查个人知识库里的两条陈述是否互相矛盾。两条各带文件、行号、原文与 verified 日期。\n"
+    "只回答一个 JSON：{\"relation\":\"conflict|same|distinct\",\"newer\":\"a|b|unknown\",\"reason\":\"≤50字\"}\n"
+    "规则：\n"
+    "- conflict：说的是同一实体、同一属性，但值不同（如一边 MySQL 一边 PostgreSQL）。\n"
+    "- same：意思一样，只是措辞/格式不同。\n"
+    "- distinct：其实是不同实体或不同属性，只是字面主语撞了（两个不同的服务都写「端口」）。\n"
+    "- newer：conflict 时哪条更像当前状态（看日期/措辞），判不出写 unknown。"
+)
+
+# 跨笔记同名主语最常见于表头/泛称 → 不参与配对（否则候选全是噪声）
+CONFLICT_GENERIC_SUBJECTS = {
+    "项", "值", "内容", "状态", "类型", "用途", "项目", "现状", "特点", "指标", "备注", "说明",
+    "文件", "工具", "模型", "版本", "端口", "有效期", "provider名称", "baseurl", "安装位置",
+    "操作系统", "cpu", "内存", "gpu", "显存占用", "生成速度", "速度",
+}
+
+_CONFLICT_BOLD_RE = re.compile(r"^[-*]?\s*\*\*([^*：:]{2,24})\*\*\s*[：:]\s*(.+?)\s*$")
+
+
+def conflict_extract_claims(vault: Path, rel_dirs):
+    """从若干目录的笔记里抽「主语-值」声明。
+
+    两个来源（都要求主语是行内可见的、≥2 字、非泛称）：
+      1) 两列表格行  | 主语 | 值 |
+      2) 粗体字段行  - **主语**：值
+    返回 [{file,line,subject,value,nsubj,nvalue,raw,verified}]
+    """
+    out = []
+    for rel_dir in rel_dirs:
+        d = vault / rel_dir
+        if not d.exists():
+            continue
+        for p in sorted(d.rglob("*.md")):
+            rel = p.relative_to(vault).as_posix()
+            text = read_text(p)
+            fm, body = split_frontmatter(text)
+            m = re.search(r"^verified:\s*(\d{4}-\d{2}-\d{2})", fm or "", re.M)
+            verified = m.group(1) if m else ""
+            for i, line in enumerate(body.split("\n"), 1):
+                s = line.strip()
+                pairs = []
+                if s.startswith("|") and s.endswith("|"):
+                    cells = [c.strip() for c in s.strip("|").split("|")]
+                    if len(cells) == 2 and cells[0] and cells[1] \
+                            and not set(cells[0]) <= set("-: "):
+                        pairs.append((cells[0], cells[1]))
+                else:
+                    m2 = _CONFLICT_BOLD_RE.match(s)
+                    if m2:
+                        pairs.append((m2.group(1).strip(), m2.group(2).strip()))
+                for subj, val in pairs:
+                    val_clean = val.strip().strip("`").strip()
+                    if not subj or not val_clean:
+                        continue
+                    nsubj = sem_norm(subj)
+                    if len(nsubj) < 2 or nsubj in CONFLICT_GENERIC_SUBJECTS:
+                        continue
+                    out.append({"file": rel, "line": i, "subject": subj,
+                                "value": val_clean[:120], "nsubj": nsubj,
+                                "nvalue": sem_norm(val_clean),
+                                "raw": s[:200], "verified": verified})
+    return out
+
+
+def conflict_candidate_pairs(claims, max_pairs: int = 25):
+    """同 nsubj、不同 nvalue、来自不同文件 → 候选对（排序稳定）。"""
+    from itertools import combinations
+    by = {}
+    for c in claims:
+        by.setdefault(c["nsubj"], []).append(c)
+    pairs = []
+    for nsubj, cs in sorted(by.items()):
+        for a, b in combinations(cs, 2):
+            if a["file"] == b["file"]:
+                continue            # 同一篇内部的自相矛盾不在此列（留给人工读）
+            if a["nvalue"] == b["nvalue"]:
+                continue
+            pairs.append({"subject": a["subject"], "nsubj": nsubj, "a": a, "b": b})
+    pairs.sort(key=lambda p: (p["nsubj"], p["a"]["file"], p["b"]["file"]))
+    return pairs[:max_pairs]
+
+
+def cmd_dream_conflicts(args):
+    vault = Path(args.vault).expanduser().resolve()
+    out_root = Path(args.out).expanduser().resolve()
+    tmp_dir = out_root / DREAM_TMP_NAME
+    if not vault.exists():
+        print(f"vault 不存在：{vault}")
+        return 2
+    base, key = sem_llm_config(args)
+    if not key:
+        print("找不到 FreeLLMAPI key：设 FREELMAPI_KEY 或让 config.yaml 里有 freellmapi provider")
+        return 2
+    rel_dirs = [x.strip() for x in args.dirs.split(",") if x.strip()]
+    model = args.model
+    lock = DreamLock(vault)
+    if not lock.acquire():
+        return 1
+    items, counters = [], {"conflict": 0, "same": 0, "distinct": 0, "error": 0}
+    calls = 0
+    try:
+        claims = conflict_extract_claims(vault, rel_dirs)
+        pairs = conflict_candidate_pairs(claims, args.max_pairs)
+        print(f"Phase 1 Claims: {len(claims)} 条声明 · 候选对 {len(pairs)}（限定 {args.max_pairs}）"
+              f" · 网关 {base} · 模型 {model}")
+        for idx, pr in enumerate(pairs, 1):
+            a, b = pr["a"], pr["b"]
+            user = (f"主语：{pr['subject']}\n\n"
+                    f"A: file={a['file']} line={a['line']} verified={a['verified']}\n"
+                    f"   原文：{a['raw']}\n\n"
+                    f"B: file={b['file']} line={b['line']} verified={b['verified']}\n"
+                    f"   原文：{b['raw']}\n\n"
+                    "这两条对同一个事物是否矛盾？")
+            calls += 1
+            try:
+                out = sem_llm_json(base, key, model, CONFLICT_SYS, user,
+                                   timeout=args.timeout, max_tokens=3000)
+            except Exception as e:
+                counters["error"] += 1
+                items.append({"task": "conflict", "subject": pr["subject"],
+                              "action": "keep", "pair": [a["file"], b["file"]],
+                              "confidence": "low", "reason": f"LLM 失败：{e}"})
+                continue
+            rel = str(out.get("relation") or "").strip().lower()
+            newer = str(out.get("newer") or "unknown").strip().lower()
+            reason = str(out.get("reason") or "")[:120]
+            if rel not in ("conflict", "same", "distinct"):
+                rel = "distinct"
+            if rel != "conflict":
+                counters[rel] += 1
+                items.append({"task": "conflict", "subject": pr["subject"], "action": "keep",
+                              "pair": [a["file"], b["file"]], "confidence": "low",
+                              "relation": rel, "reason": reason or rel})
+                continue
+            if newer not in ("a", "b"):
+                newer = "unknown"
+            counters["conflict"] += 1
+            items.append({
+                "task": "conflict", "action": "conflict", "state": "frozen",
+                "subject": pr["subject"], "pair": [a["file"], b["file"]],
+                "claims": [
+                    {"side": "a", "file": a["file"], "line": a["line"],
+                     "text": a["value"], "raw": a["raw"], "verified": a["verified"]},
+                    {"side": "b", "file": b["file"], "line": b["line"],
+                     "text": b["value"], "raw": b["raw"], "verified": b["verified"]},
+                ],
+                "newer": newer, "confidence": "medium", "reason": reason,
+            })
+            print(f"  [{idx}/{len(pairs)}] ⚠ conflict: {a['file']}:{a['line']} vs "
+                  f"{b['file']}:{b['line']}（{pr['subject']}，newer={newer}）")
+
+        for i, it in enumerate(items, 1):
+            it["id"] = f"p{i:03d}"
+            it["status"] = "frozen" if it.get("action") == "conflict" else "keep"
+            it["applied_at"] = None
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+        run_dir = out_root / f"{date.today().isoformat()}-{run_id}"
+        manifest = {"version": 2, "kind": "conflicts", "run_id": run_id,
+                    "generated_at": datetime.now().isoformat(timespec="seconds"),
+                    "vault": str(vault), "model": model, "base_url": base,
+                    "stats": {"claims": len(claims), "pairs": len(pairs),
+                              "llm_calls": calls, **counters},
+                    "items": items}
+        lines = [f"# dream-conflicts 提案 — {date.today().isoformat()}", "",
+                 f"- run: `{run_id}` · 模型 `{model}` · LLM 调用 {calls} 次",
+                 f"- vault: `{vault}`",
+                 f"- 声明 {len(claims)} 条 · 候选对 {len(pairs)} · conflict **{counters['conflict']}** · "
+                 f"same {counters['same']} · distinct {counters['distinct']} · error {counters['error']}", "",
+                 "> 本目录只含提案，**不修改任何 L1 文件**。冲突是冻结的（frozen），需人工裁决后改笔记；",
+                 "> `dream-apply` 不会动 conflict 条目（它只认 proposed_edit / create_file）。", ""]
+        confs = [it for it in items if it.get("action") == "conflict"]
+        if confs:
+            lines += ["## 待裁决冲突（frozen）", "",
+                      "| id | 主语 | A | B | 更新 | 说明 |", "|---|---|---|---|---|---|"]
+            for it in confs:
+                ca, cb = it["claims"]
+                newer = it.get("newer") or "unknown"
+                lines.append(f"| {it['id']} | {it['subject']} | `{ca['file']}:{ca['line']}` "
+                             f"{ca['text'][:40]} | `{cb['file']}:{cb['line']}` {cb['text'][:40]} | "
+                             f"{newer} | {it['reason']} |")
+            lines.append("")
+        keeps = [it for it in items if it.get("action") == "keep"]
+        if keeps:
+            lines += ["## 已判为同义 / 不同实体（keep）", "",
+                      "| 主语 | 对 | 判定 | 理由 |", "|---|---|---|---|"]
+            for it in keeps:
+                lines.append(f"| {it['subject']} | `{it['pair'][0]}` vs `{it['pair'][1]}` | "
+                             f"{it.get('relation', '')} | {it['reason']} |")
+            lines.append("")
+        text_md = "\n".join(lines)
+        if args.dry_run:
+            print(text_md)
+            print(f"\n[dry-run] 未写文件。将写入：{run_dir}")
+        else:
+            dream_safe_write(run_dir / "manifest.json",
+                             json.dumps(manifest, ensure_ascii=False, indent=2), tmp_dir)
+            dream_safe_write(run_dir / "proposal.md", text_md, tmp_dir)
+            print(f"✔ 提案已写入 {run_dir}")
+            print(f"  conflict {counters['conflict']} · same {counters['same']} · "
+                  f"distinct {counters['distinct']} · error {counters['error']} · 调用 {calls} 次")
         return 0
     finally:
         lock.release()
@@ -3907,6 +4129,19 @@ def build_parser():
     sp.add_argument("--timeout", type=int, default=90, help="单次调用超时秒数（默认 90）")
     sp.add_argument("--dry-run", action="store_true", help="只打印提案，不写文件")
     sp.set_defaults(func=cmd_dream_semantic)
+
+    sp = sub.add_parser("dream-conflicts",
+                        help="语义矛盾检测：同主语不同值 → LLM 判 conflict/same/distinct（只写 dream-output/）")
+    add_vault(sp)
+    sp.add_argument("--out", default=DREAM_DEFAULT_OUT, help=f"提案输出根目录（默认 {DREAM_DEFAULT_OUT}）")
+    sp.add_argument("--model", default="qwen-flash", help="网关模型名（默认 qwen-flash）")
+    sp.add_argument("--api-base", help="网关 base_url（默认读 config.yaml / FREELMAPI_BASE_URL）")
+    sp.add_argument("--dirs", default="agent-memory/facts,agent-memory/procedures",
+                    help="要扫的目录（vault 相对，逗号分隔；默认 agent-memory/facts,agent-memory/procedures）")
+    sp.add_argument("--max-pairs", type=int, default=25, help="本次最多判多少对候选（默认 25）")
+    sp.add_argument("--timeout", type=int, default=90, help="单次调用超时秒数（默认 90）")
+    sp.add_argument("--dry-run", action="store_true", help="只打印提案，不写文件")
+    sp.set_defaults(func=cmd_dream_conflicts)
 
     sp = sub.add_parser("refresh-index",
                         help="现算统计数字并刷新 README/index 的 AUTO 块（默认只检查，过期退出码 1）")

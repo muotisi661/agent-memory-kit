@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### 新增
+
+- `amk.py dream-conflicts`（语义矛盾检测，待办 3 落地）：扫 `agent-memory/facts` / `procedures` 里
+  的 `| 主语 | 值 |` 两列表格行与 `- **主语**：值` 字段行 → **同主语、不同值、不同文件** = 候选对
+  （纯代码聚类；泛称主语 状态/类型/端口/版本… 与同一篇内部不配对）→ LLM 只回答
+  `conflict / same / distinct` 与 `newer`（a|b|unknown）→ `conflict` 条目 `state=frozen`，
+  **不产 proposed_edit / create_file**（`dream-apply` 只认这两种，不会动冲突）—— 等人工裁决。
+  产物只写 `dream-output/`；离线回归 `tests/step14`（正例 / 同义 / distinct / 泛称过滤 / 同文件不配对）。
+- `dream-status` 汇总新增「⚖ 待裁决冲突 N 条（frozen）」。
+
 ### 安全
 
 - `dream-semantic` 发模型前脱敏：新增 `screen_secrets()`，`sem_llm_json` 送出 system/user 前把
