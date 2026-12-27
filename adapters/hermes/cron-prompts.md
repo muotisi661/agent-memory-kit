@@ -155,18 +155,22 @@ timeout 600 python scripts/amk.py dream-semantic --vault "$VAULT" --task both \
   --allow-create --min-create-hits 3 --min-hits 3 --max-targets 10 --max-wiki-files 45 2>&1 | tail -20
 - 依赖本地 OpenAI 兼容网关。连不上就写「网关未启动，语义层跳过」，不要反复重试。
 
+### 3b. 语义矛盾检测（dream-conflicts）
+timeout 300 python scripts/amk.py dream-conflicts --vault "$VAULT" --model deepseek-flash 2>&1 | tail -8
+- 只出 frozen 提案（不产 proposed_edit，dream-apply 不会动）；有 conflict 就在最终回复里报「冲突 N 条（待裁决）」。
+
 ### 4. 汇总（用 python 读 manifest.json 统计，不要凭输出里的话自己数）
 - ls -1t "$DREAM_OUT" | head -5，找出今天日期开头的 run 目录
-- 对每个 manifest.json：统计 items 的 action/verdict 分布
+- 对每个 manifest.json：统计 items 的 action/verdict 分布（conflicts 用 action=conflict/keep）
 
 ### 禁止
 - 不执行 dream-apply，不写、不删、不移动任何 L1 文件，不 git commit，不跑 qmd update/embed。
 
 ### 最终回复（<400 字符）
-- 每套一行：`dream: N 条提案`、`verify: N 条与实测不符`、`dream-semantic: edit X · create Y · keep Z`
+- 每套一行：`dream: N 条提案`、`verify: N 条与实测不符`、`dream-semantic: edit X · create Y · keep Z`、`dream-conflicts: 冲突 N 条（待裁决）`
 - 有提案时附待审目录与命令：`amk.py dream-apply <run-dir> --yes`
 - 某步失败写「X 失败：<一行原因>」，不要假装成功
-- 三套全零提案且无失败 → 只回 `[SILENT]`（Hermes 的静默控制符，不推送）
+- 四套全零提案且无失败 → 只回 `[SILENT]`（Hermes 的静默控制符，不推送）
 ```
 
 **为什么和任务 B（记忆体检）分开**：体检只读 `agent-memory/` 的 frontmatter 与断链，是「结构完整性」；

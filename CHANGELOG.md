@@ -54,6 +54,14 @@
   `## X（详解）` 节首句）+ 4 条断言。关掉两处过滤时断言全红并真的建出零信息页 —— 用例有效性已对照验证。
   坑：陷阱必须拆到**不同笔记**，同一篇里收到第一条就 `break`，第二条测不出来（首版就写在同一篇，假绿）。
 
+### 其它
+
+- `adapters/hermes/git-hooks/post-commit`：Windows（MINGW/MSYS/CYGWIN）上未设 `AMK_GIT_SSL_BACKEND` 时
+  自动加 `-c http.sslBackend=openssl`；Linux/macOS 不动（不少 Linux git 只编译了 gnutls，硬带该后端会直接
+  推送失败，Muse VM 实测）。
+- `adapters/hermes/cron-prompts.md` 任务 E 补「3b dream-conflicts」段（只出 frozen 提案、待裁决），
+  汇总与最终回复对齐四套流水线。
+
 ## [0.1.2] - 2026-12-14
 
 ### 修复

@@ -69,10 +69,12 @@ AMK_AUTO_PUSH_DEBUG=1 git commit -m "..."  # 打印分支、代理模式、push 
 
 ```bash
 export AMK_PROXY_PORT=<你的本地代理端口>   # 装了代理才设；不设=直连（Clash 系常见默认端口）
-export AMK_GIT_SSL_BACKEND=openssl        # 默认 schannel 走代理握手失败时换 openssl 后端
+export AMK_GIT_SSL_BACKEND=openssl        # 可选覆盖；未设时 Windows 自动用 openssl
 ```
 
-Linux / macOS 两个都不用设。
+`AMK_GIT_SSL_BACKEND` 在 Windows（MINGW/MSYS/CYGWIN）上不设也会自动加 `openssl`；
+Linux/macOS 手动设反而会失败（不少 Linux 的 git 只编译了 gnutls，不认这个后端）。
+`AMK_PROXY_PORT` 仍需显式设置。
 
 ## 验证它真的在工作
 

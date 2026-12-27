@@ -20,7 +20,9 @@
 #   AMK_PROXY_PORT=<端口>  → 先探 127.0.0.1:<端口>：通就用它，不通就清空 HTTP(S)_PROXY 走直连。
 #   为什么不在探不到时硬塞 -c http.proxy= —— 环境变量仍会被 git 的 curl 读到，必须一起 unset。
 #   AMK_GIT_SSL_BACKEND=openssl → 给每条 git 命令加 -c http.sslBackend=openssl。
-#   某些 Windows 环境用默认 schannel 后端走代理会握手失败，换 openssl 后端即可；Linux/macOS 不需要。
+#   某些 Windows 环境用默认 schannel 后端走代理会握手失败，换 openssl 后端即可。
+#   未显式设置时：Windows（MINGW/MSYS/CYGWIN）自动用 openssl；Linux/macOS 不动 ——
+#   Linux 的 git 常只编译了 gnutls（没有 openssl 后端），硬带这个参数会直接推送失败（Muse VM 实测）。
 # ───────────────────────────────────────────────────────────────────────────
 set -u
 
@@ -57,7 +59,14 @@ if [ -n "${AMK_PROXY_PORT:-}" ]; then
 else
   PROXY_MODE="direct (no proxy configured)"
 fi
-[ -n "${AMK_GIT_SSL_BACKEND:-}" ] && GIT_ARGS="$GIT_ARGS -c http.sslBackend=${AMK_GIT_SSL_BACKEND}"
+# ssl 后端：显式设置优先；未设时 Windows（Git Bash）自动 openssl，Linux/macOS 不动
+SSL_BACKEND="${AMK_GIT_SSL_BACKEND:-}"
+if [ -z "$SSL_BACKEND" ]; then
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) SSL_BACKEND="openssl" ;;
+  esac
+fi
+[ -n "$SSL_BACKEND" ] && GIT_ARGS="$GIT_ARGS -c http.sslBackend=${SSL_BACKEND}"
 
 UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"
 
