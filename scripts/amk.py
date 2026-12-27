@@ -786,6 +786,12 @@ def cmd_lint(args):
         elif len(types) > 2:
             warns.append(f"{rel}: 类型标签堆砌 {types}（保留最贴切的 1~2 个）")
 
+        # volatility 分级（S6）：facts / procedures 必填 state|external|stable，供 30/90/180 天保鲜分档
+        if layout == "flat" and p.name.lower() != "readme.md" \
+                and p.parent.name in ("facts", "procedures"):
+            if not parse_volatility(fm):
+                warns.append(f"{rel}: 缺 volatility（state|external|stable，用于 30/90/180 天保鲜分档）")
+
         # 2) wikilink 死链
         # 路径式链接（[[agent-memory/index]]、[[references/代理工具配置]]）在 Obsidian 里按
         # vault 根相对路径解析；而 all_names 里只有文件名 → 这类合法链接会被全判成死链。
@@ -1239,19 +1245,42 @@ def cmd_promote(args):
 
 # ---------------------------------------------------------------- stats
 
-def freshness_report(root: Path):
-    """按 frontmatter 的 verified 距今统计新鲜度（只读，不下结论：过期=待复核，不是事实错了）。
+# volatility 分级 → 保鲜天数（S6 方案 v2）：state 30 / external 90 / stable 180 天
+VOLATILITY_DAYS = {"state": 30, "external": 90, "stable": 180}
+VOLATILITY_DEFAULT = "state"        # 缺 volatility 时按最保守的 30 天档算，并单列 missing_vol
+FRESHNESS_DIRS = ("agent-memory/facts", "agent-memory/procedures",
+                  "references", "wiki/references")
 
-    返回 {total, missing, over30, over90, over180}。
+
+def parse_volatility(fm: str) -> str:
+    """读 frontmatter 的 volatility 字段；不在 state|external|stable 内返回空串。"""
+    m = re.search(r"^volatility\s*:\s*['\"]?([A-Za-z]+)['\"]?\s*$", fm or "", re.M)
+    v = (m.group(1).lower() if m else "")
+    return v if v in VOLATILITY_DAYS else ""
+
+
+def freshness_report(root: Path):
+    """按 frontmatter 的 volatility 档统计超期（只读，不下结论：过期=待复核，不是事实错了）。
+
+    每篇按自己的档判定：state 30 天 / external 90 天 / stable 180 天；缺 volatility 的
+    按 state(30 天) 档算并单独计数。缺 verified 的单独计数、不算超期。
+    返回 {total, missing, missing_vol, overdue, by_tier{state|external|stable:{total,overdue}}}。
     """
-    total = missing = o30 = o90 = o180 = 0
+    total = missing = missing_vol = overdue = 0
+    by_tier = {k: {"total": 0, "overdue": 0} for k in VOLATILITY_DAYS}
     today = date.today()
     for p in (sorted(root.rglob("*.md")) if root.exists() else []):
         if p.name.lower() == "readme.md":            # 目录说明不算事实笔记
             continue
         fm, _ = split_frontmatter(read_text(p))
-        m = re.search(r"^verified\s*:\s*(\d{4}-\d{2}-\d{2})", fm or "", re.M)
         total += 1
+        vol = parse_volatility(fm)
+        if vol:
+            by_tier[vol]["total"] += 1
+        else:
+            missing_vol += 1
+            vol = VOLATILITY_DEFAULT
+        m = re.search(r"^verified\s*:\s*(\d{4}-\d{2}-\d{2})", fm or "", re.M)
         if not m:
             missing += 1
             continue
@@ -1260,34 +1289,36 @@ def freshness_report(root: Path):
         except ValueError:
             missing += 1
             continue
-        age = (today - d).days
-        if age > 30:
-            o30 += 1
-        if age > 90:
-            o90 += 1
-        if age > 180:
-            o180 += 1
-    return {"total": total, "missing": missing, "over30": o30, "over90": o90, "over180": o180}
+        if (today - d).days > VOLATILITY_DAYS[vol]:
+            overdue += 1
+            if parse_volatility(fm):
+                by_tier[vol]["overdue"] += 1
+    return {"total": total, "missing": missing, "missing_vol": missing_vol,
+            "overdue": overdue, "by_tier": by_tier}
 
 
 def freshness_line(vault: Path) -> str:
-    """stats 用的一行摘要（flat 布局：vault/agent-memory 的 facts + procedures）。"""
-    root = vault / FLAT_DIR
-    if not root.exists():
+    """stats 用的一行摘要：facts / procedures / references / wiki/references 按 volatility 分档。"""
+    agg = {"total": 0, "missing": 0, "missing_vol": 0, "overdue": 0,
+           "by_tier": {k: {"total": 0, "overdue": 0} for k in VOLATILITY_DAYS}}
+    for sub in FRESHNESS_DIRS:
+        d = vault / sub
+        if not d.exists():
+            continue
+        r = freshness_report(d)
+        for k in ("total", "missing", "missing_vol", "overdue"):
+            agg[k] += r[k]
+        for tier in VOLATILITY_DAYS:
+            agg["by_tier"][tier]["total"] += r["by_tier"][tier]["total"]
+            agg["by_tier"][tier]["overdue"] += r["by_tier"][tier]["overdue"]
+    if not agg["total"]:
         return ""
-    agg = {"total": 0, "missing": 0, "over30": 0, "over90": 0, "over180": 0}
-    for sub in ("facts", "procedures"):
-        d = root / sub
-        if d.exists():
-            r = freshness_report(d)
-            for k in agg:
-                agg[k] += r[k]
-    r = agg
-    if not r["total"]:
-        return ""
-    return (f"保鲜（verified 距今，过期=待复核不是事实错）：>30 天 {r['over30']} · "
-            f">90 天 {r['over90']} · >180 天 {r['over180']}（共 {r['total']} 篇，"
-            f"缺 verified {r['missing']}）")
+    t = agg["by_tier"]
+    return (f"保鲜（volatility 分档 30/90/180 天，过期=待复核不是事实错）：共 {agg['total']} 篇，"
+            f"超期 {agg['overdue']}（state {t['state']['overdue']}/{t['state']['total']} · "
+            f"external {t['external']['overdue']}/{t['external']['total']} · "
+            f"stable {t['stable']['overdue']}/{t['stable']['total']}）· "
+            f"缺 verified {agg['missing']} · 缺 volatility {agg['missing_vol']}")
 
 
 def cmd_stats(args):

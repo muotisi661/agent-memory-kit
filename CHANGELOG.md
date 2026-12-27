@@ -11,6 +11,12 @@
   `archive/reports/`，**没有任何删除路径**（不 unlink、不 git rm）；无日期文件原地不动并单独列清单；
   目标同名：内容一致跳过（不删源），不一致加时间后缀另存，绝不覆盖；默认 dry-run（有过期项退出码 1，
   `--apply` 才移动，复跑「过期 0」退出码 0）。离线回归 `tests/step17`（日期全用 `date.today()` 现算）。
+- **volatility 保鲜分级（`stats` / `lint`）**：`stats --layout flat` 的 freshness 改为按 frontmatter
+  `volatility: state|external|stable` 分档（30 / 90 / 180 天）判定超期，统计范围扩到
+  `agent-memory/facts` + `procedures` + `references/` + `wiki/references/`；缺 volatility 按最保守的
+  state 档算并单列 `缺 volatility`。输出形如「共 65 篇，超期 0（state 0/43 · external 0/14 · stable 0/8）
+  · 缺 verified 0 · 缺 volatility 0」。`lint --layout flat` 对 facts / procedures 缺 volatility 报警告。
+  回归 `tests/step16`（fixture 扩到 7 篇：三档超期 + 60 天 external 不算超期 + 缺 verified + 缺 volatility）。
 
 ## [0.1.3] - 2026-12-27
 
