@@ -3,6 +3,15 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，格式参考
 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- `amk.py gc`：按**文件名日期**回收过期流水（默认 `reports/` 里 >30 天的 `*.md`）→ 只 `move` 到
+  `archive/reports/`，**没有任何删除路径**（不 unlink、不 git rm）；无日期文件原地不动并单独列清单；
+  目标同名：内容一致跳过（不删源），不一致加时间后缀另存，绝不覆盖；默认 dry-run（有过期项退出码 1，
+  `--apply` 才移动，复跑「过期 0」退出码 0）。离线回归 `tests/step17`（日期全用 `date.today()` 现算）。
+
 ## [0.1.3] - 2026-12-27
 
 ### 新增

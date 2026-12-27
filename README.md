@@ -191,6 +191,7 @@ L1 只是一堆 Markdown，放哪都行。按"要不要人也看"来选：
 | `amk.py promote --vault PATH` | 把过长的 L0 条目下沉到 L1，替换成指针（`--dry-run` 预览） |
 | `amk.py stats --vault PATH` | 各层文件数 / 字符数 / 占用率 / 最近更新 |
 | `amk.py archive --vault PATH --file F` | 一次性内容归档到 `archive/YYYY-MM/` |
+| `amk.py gc --vault PATH [--apply]` | 按**文件名日期**回收过期流水（默认 `reports` >30 天）：只 move 到 `archive/reports/`、**永不删**，无日期文件原地不动；默认 dry-run（有过期项退出码 1） |
 | `amk.py audit-entities --vault PATH` | 实体抽取审计：每篇 fact 的实体 → state.db 命中的 top 会话 |
 | `amk.py dream --vault PATH` | 离线纠错：历史会话里的对立值 → 提案（只写 `<cwd>/dream-output/`，不碰 L1；可用 `--out` 或环境变量 `AMK_DREAM_OUT` 改输出目录） |
 | `amk.py dream-apply RUN --yes` | 应用提案（默认 dry-run，校验 sha256，`--only p001` 可选条） |

@@ -72,3 +72,5 @@ dream-output/
 tests/step13/remote.git/
 tests/step13/other/
 tests/step13/last2.out
+# Step 17 fixture 生成物（gc 回收）
+tests/step17/work/

@@ -4,7 +4,7 @@
 amk.py — Agent Memory Kit 命令行工具
 
 单文件、零第三方依赖、Python 3.9+。
-命令：init / lint / fmcheck / boot / promote / stats / archive / audit-entities /
+命令：init / lint / fmcheck / boot / promote / stats / archive / gc / audit-entities /
       dream / dream-apply / dream-status / dream-semantic / verify / stamp / refresh-index
 
 设计原则：所有操作都是幂等的，任何会改动文件的操作都支持 --dry-run。
@@ -1399,6 +1399,104 @@ def cmd_archive(args):
     shutil.move(str(src), str(dst))
     print(f"✔ {src.relative_to(vault).as_posix()} → {dst.relative_to(vault).as_posix()}")
     return 0
+
+
+# ---------------------------------------------------------------- gc（流水报告回收）
+
+GC_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def cmd_gc(args):
+    """按文件名日期回收过期流水文件：只 move、永不删；默认 dry-run。
+
+    自动档只吃「文件名里带 YYYY-MM-DD 且距今 > --days 天」的文件：
+    - 日期取自文件名，不看 mtime（clone / 拷贝会把 mtime 重置成今天，日期写在名字里才稳）；
+    - 无日期的文件原地不动，单独列清单等人工判断；
+    - 目标已存在同名文件：内容一致就跳过并报出来（已归档过），不一致才加时间后缀，绝不覆盖；
+    - 本命令没有任何删除路径（不 unlink、不 git rm）；回滚靠 git tag / revert。
+    """
+    vault = Path(args.vault).expanduser().resolve()
+    if not vault.exists():
+        print(f"vault 不存在：{vault}", file=sys.stderr)
+        return 2
+    try:
+        today = date.fromisoformat(args.today) if args.today else date.today()
+    except ValueError:
+        print(f"非法 --today：{args.today!r}（要 YYYY-MM-DD）", file=sys.stderr)
+        return 2
+    dirs = [d.strip().strip("/") for d in args.dirs.split(",") if d.strip()]
+    to = args.to or dirs[0]
+    # --to 会拼进 archive/ 路径：只允许汉字/字母/数字/._-，防 ../ 移出库
+    if not re.fullmatch(r"[A-Za-z0-9._\-\u4e00-\u9fff]+", to) or ".." in to:
+        print(f"非法 --to：{to!r}", file=sys.stderr)
+        return 2
+
+    expire, undated, missing = [], [], []
+    scanned = 0
+    for rel in dirs:
+        root = vault / rel
+        if not root.is_dir():
+            missing.append(rel)
+            continue
+        for p in sorted(root.glob("*.md")):
+            if p.name.lower() == "readme.md":
+                continue
+            scanned += 1
+            m = GC_DATE_RE.search(p.name)
+            d0 = None
+            if m:
+                try:
+                    d0 = date.fromisoformat(m.group(1))
+                except ValueError:
+                    d0 = None
+            if d0 is None:
+                undated.append(p)
+                continue
+            age = (today - d0).days
+            if age > args.days:
+                expire.append((p, age))
+
+    mode = "移动" if args.apply else "dry-run"
+    fresh_n = scanned - len(expire) - len(undated)
+    print(f"[{mode}] 扫描 {scanned} 篇（{','.join(dirs)}）：过期 {len(expire)}（> {args.days} 天）· 未过期 {fresh_n} · 无日期 {len(undated)}")
+    for rel in missing:
+        print(f"  ! 目录不存在：{rel}")
+    for p, age in expire:
+        print(f"  ✘ 过期 {age:4d} 天  {p.relative_to(vault).as_posix()}")
+    for p in undated:
+        print(f"  ? 无日期（原地不动，人工判断）  {p.relative_to(vault).as_posix()}")
+
+    if not args.apply:
+        if expire:
+            print(f"\n[dry-run] 未移动任何文件。执行归档：同一条命令加 --apply（目标 archive/{to}/，只 move 不删）")
+        return 1 if expire else 0
+
+    moved = skipped = failed = 0
+    for p, age in expire:
+        dst_dir = vault / "archive" / to
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / p.name
+        if dst.exists():
+            try:
+                same = dst.read_bytes() == p.read_bytes()
+            except OSError:
+                same = False
+            if same:
+                # 已归档过同一份：跳过，不删源文件（删文件永不自动）
+                print(f"  = 已归档过且内容一致，跳过（不删）：{p.relative_to(vault).as_posix()}")
+                skipped += 1
+                continue
+            dst = dst.with_name(f"{p.stem}-{datetime.now():%H%M%S}{p.suffix}")
+        try:
+            shutil.move(str(p), str(dst))
+        except OSError as e:
+            print(f"  ! 移动失败 {p.relative_to(vault).as_posix()}：{e}")
+            failed += 1
+            continue
+        moved += 1
+        print(f"  ✔ {p.relative_to(vault).as_posix()} → {dst.relative_to(vault).as_posix()}")
+    print(f"\n[{mode}] 已移动 {moved} 篇 → archive/{to}/ · 跳过 {skipped} · 失败 {failed}（未删除任何文件）")
+    return 1 if failed else 0
 
 
 # ---------------------------------------------------------------- dream: 实体审计
@@ -4209,6 +4307,15 @@ def build_parser():
     sp.add_argument("--file", required=True)
     sp.add_argument("--to", help="目标子目录，默认当年当月")
     sp.set_defaults(func=cmd_archive)
+
+    sp = sub.add_parser("gc", help="按文件名日期回收过期流水（只 move 到 archive/，永不删；默认 dry-run）")
+    add_vault(sp)
+    sp.add_argument("--dirs", default="reports", help="要回收的目录（vault 相对，逗号分隔；默认 reports）")
+    sp.add_argument("--days", type=int, default=30, help="文件名日期距今超过这么多天算过期（默认 30）")
+    sp.add_argument("--to", help="archive/ 下的目标子目录（默认取 --dirs 第一个，即 reports → archive/reports/）")
+    sp.add_argument("--today", help="基准日期 YYYY-MM-DD（默认今天；测试用，不要写死日期）")
+    sp.add_argument("--apply", action="store_true", help="真正移动；不加只列清单（dry-run，有过期项退出码 1）")
+    sp.set_defaults(func=cmd_gc)
 
     sp = sub.add_parser("audit-entities", help="实体抽取审计：每篇的实体 → state.db 的 top 会话")
     add_vault(sp)
